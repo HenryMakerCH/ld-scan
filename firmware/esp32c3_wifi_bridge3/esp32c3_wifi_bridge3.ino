@@ -48,7 +48,7 @@ static uint32_t lastCmd = 0;
 static uint32_t lastWifiTry = 0;
 static uint32_t lastLog = 0;
 static uint32_t rxTotal = 0, txTotal = 0;
-static bool autoStart = true;
+static bool autoStart = false;   // 上电不自动启动雷达（等上位机发 54 A0；收到 0xA0 会置回 true）
 static bool serverStarted = false;
 static bool wasConnected = false;
 

@@ -13,7 +13,7 @@ export ARDUINO_DIRECTORIES_USER='D:\arduino-cli\user'
 cd /d/arduino-cli
 
 ./arduino-cli.exe --no-color compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" \
-  --build-path "D:\\arduino-cli\\build\\$BUILD" "D:\\hermes\\ld-lidar\\$SKETCH" 2>&1 \
+  --build-path "D:\\arduino-cli\\build\\$BUILD" "D:\\hermes\\ld-scan\\$SKETCH" 2>&1 \
   | tr '\r' '\n' | grep -E "Sketch uses|error" | head -6
 
 B="D:/arduino-cli/build/$BUILD/$NAME"
