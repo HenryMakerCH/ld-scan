@@ -9,12 +9,13 @@
     所以每个点都有自己的 yaw（等效「无级」站位）。
   * 一次命令转 180°（speed=100 步/s ≈ 11.25°/s → 16 s），往返多趟（--passes）
     累积原始样本，样本按 (yaw, 仰角) 网格取中位数 → 精细点云（refine.py 也可重跑）。
-  * 扫描过程中后台线程用 matplotlib 画累积点云，每 --snap-every 秒存一张 PNG（--live 则弹窗口）。
+  * 进度：每 1 s 在 stdout 打一行（pass / 当前 yaw / 百分比 / 样本数 / 剩余秒），同时写 out/progress.json
+    （字段 pass_, passes, role, yaw, pct, samples, elapsed, eta, finished）→ 外部/Agent 读它就知道进度。
 
 输出目录 scans/run_<时间戳>/ : raw.npz（yaw/a100/d/c/pass）, meta.json, live_*.png, fine.ply
 
 用法:
-  python scan_low.py                                  # 默认策略：±91°（外扩 1°）2 趟 = 粗扫 40 + 精扫 10 步/s，约 205 s，带实时窗口
+  python scan_low.py                                  # 默认策略：±91°（外扩 1°）2 趟 = 粗扫 40 + 精扫 10 步/s，约 205 s
   python scan_low.py --start -30 --end 30 --passes 1 --speed-list 10   # 小范围快速自测
   扫完自动跑 post_scan.postprocess：裁 ±90 → 覆盖率/端部/两趟报告 → 8 mm 体素 fine_voxel.ply + shots/
   速度会被固件量化到 5 步/s 的整数倍（见 eff_speed）。
@@ -229,45 +230,6 @@ def bin_grid(yaw, a100, d, ybin=0.5, ebin=0.5, min_count=1):
 VIZ_DTYPE = np.dtype([("yaw", "<f4"), ("a100", "<i4"), ("d", "<u2")])
 
 
-class VizFeed(threading.Thread):
-    """每 every 秒把「上次以来」的新样本（进行中趟用线性 yaw 近似）追加到 run/viz_stream.bin。
-    只做 numpy 轻活、不渲染 → 不抢采集线程的 GIL（渲染在独立进程 live_view.py 里）。
-    另写 viz_status.json（累计样本数 / 趟进度）供查看器显示。"""
-
-    def __init__(self, scanner, out_dir: Path, every=2.0):
-        super().__init__(daemon=True)
-        self.sc = scanner
-        self.out = Path(out_dir)
-        self.every = float(every)
-        self.stop_evt = threading.Event()
-        self.total = 0
-
-    def run(self):
-        f = open(self.out / "viz_stream.bin", "wb", buffering=0)
-        try:
-            while True:
-                final = self.stop_evt.wait(self.every)
-                got = self.sc.viz_new()
-                if got is not None:
-                    yaw, a100, d = got
-                    rec = np.empty(len(yaw), dtype=VIZ_DTYPE)
-                    rec["yaw"] = yaw
-                    rec["a100"] = a100
-                    rec["d"] = d
-                    f.write(rec.tobytes())
-                    self.total += len(yaw)
-                    try:
-                        (self.out / "viz_status.json").write_text(json.dumps(dict(
-                            n=self.total, passes_done=self.sc.passes_done, passes=self.sc.passes,
-                            t=round(time.time(), 1))), encoding="utf-8")
-                    except Exception:
-                        pass
-                if final:
-                    break
-        finally:
-            f.close()
-
-
 # ---------------------------------------------------------------- 扫描控制
 class Sweeper:
     def __init__(self, link: Link, args):
@@ -286,12 +248,15 @@ class Sweeper:
         self._ni = 0
         self._buf = []           # [(yaw ndarray, a100 ndarray, d ndarray, c ndarray, pass int)]
         self._lock = threading.Lock()
-        self.cur = None          # 进行中趟：dict(t0, yaw_from, yaw_to, dur) → 预览用线性 yaw
+        self.out_dir = None      # main() 里设为输出目录（进度写 progress.json 用）
+        self.cur = None          # 进行中趟：dict(t0, yaw_from, yaw_to, dur) → 进度 yaw 估算
         self._viz_i = 0          # viz_stream 已消费到 link.samples 的位置
 
     # -- 日志/文本 --
-    def wait_note(self, word, timeout=30.0):
+    def wait_note(self, word, timeout=30.0, prog=None):
+        """等固件 #STEP 文本；prog 非空时每 1 s 打印一行进度并写 run/progress.json（供外部读进度）"""
         t0 = time.perf_counter()
+        last = 0.0
         while time.perf_counter() - t0 < timeout:
             with self.link.lock:
                 new = self.link.notes[self._ni:]
@@ -299,6 +264,25 @@ class Sweeper:
             for t, ln in new:
                 if word in ln:
                     return t, ln
+            now = time.perf_counter()
+            if prog and now - last >= 1.0:
+                last = now
+                el = now - prog["t0"]
+                frac = min(1.0, max(0.0, el / prog["dur"]))
+                yaw = prog["yaw_from"] + (prog["yaw_to"] - prog["yaw_from"]) * frac
+                with self.link.lock:
+                    n = len(self.link.samples) - prog["k0"]
+                rec = dict(pass_=prog["k"], passes=self.passes, role=prog["role"],
+                           yaw=round(yaw, 2), pct=round(100 * frac, 1), samples=int(n),
+                           elapsed=round(el, 1), eta=round(max(0.0, prog["dur"] - el), 1),
+                           finished=False)
+                print(f"[scan] pass {prog['k']}/{self.passes} [{prog['role']}] yaw {yaw:+6.1f}°  "
+                      f"{100 * frac:3.0f}%  样本 {n:7d}  剩余 {max(0.0, prog['dur'] - el):5.0f} s", flush=True)
+                try:
+                    (Path(self.out_dir) / "progress.json").write_text(
+                        json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
             time.sleep(0.002)
         return None, ""
 
@@ -350,7 +334,10 @@ class Sweeper:
                         dur=abs(steps_to - steps_from) / max(1, eff_speed(speed)))
         self.link.send(stepper_frame(OP_ABS, steps_to, speed))
         expected = abs(steps_to - steps_from) / max(1, eff_speed(speed)) + 3.0
-        t_done, note = self.wait_note("done", max(30.0, expected * 1.5 + 10))
+        role = "粗扫" if eff_speed(speed) >= 30 else "精扫"
+        prog = dict(t0=self.cur["t0"], dur=self.cur["dur"], yaw_from=self.cur["yaw_from"],
+                    yaw_to=self.cur["yaw_to"], k=len(self._buf) + 1, role=role, k0=k0)
+        t_done, note = self.wait_note("done", max(30.0, expected * 1.5 + 10), prog=prog)
         if t_done is None:
             raise RuntimeError("扫场超时（没收到 #STEP done）")
         ms = 0
@@ -481,9 +468,6 @@ def main():
     ap.add_argument("--ybin", type=float, default=0.5, help="方位角分箱(°)")
     ap.add_argument("--ebin", type=float, default=0.5, help="仰角分箱(°)")
     ap.add_argument("--out", default="", help="输出目录（默认 scans/run_时间戳）")
-    ap.add_argument("--snap-every", type=float, default=4.0, help="实时截图间隔 s（0=不截）")
-    ap.add_argument("--live", action=argparse.BooleanOptionalAction, default=True,
-                    help="弹本地预览窗口（live_view.py，默认开；--no-live 只存 PNG）")
     args = ap.parse_args()
 
     out = Path(args.out) if args.out else HERE / "scans" / time.strftime("run_%Y%m%d_%H%M%S")
@@ -491,24 +475,10 @@ def main():
     link = Link(args.host, args.port)
     link.start()
     sc = Sweeper(link, args)
-    viz = None
-    if args.snap_every > 0 or args.live:
-        viz = VizFeed(sc, out, every=max(0.5, args.snap_every))
-        viz.start()
-        try:
-            import subprocess
-            import sys
-            cmd = [sys.executable, str(HERE / "live_view.py"), str(out),
-                   "--every", str(max(0.5, args.snap_every))]
-            if not args.live:
-                cmd.append("--headless")
-            subprocess.Popen(cmd, close_fds=True)
-            print("[scan] 实时预览%s已启动（live_view.py 独立进程）" % ("窗口" if args.live else "PNG 后台"), flush=True)
-        except Exception as e:
-            print(f"[scan] live_view 启动失败: {e}", flush=True)
+    sc.out_dir = out                      # 进度写 out/progress.json（每 1 s，另在 stdout 打一行）
     t0 = time.perf_counter()
     try:
-        sc.run(args.start, args.end, viz)
+        sc.run(args.start, args.end)
     except KeyboardInterrupt:
         print("\n[scan] 中断", flush=True)
         for cmd in (stepper_frame(OP_EN, 0), STOP_CMD):
@@ -523,9 +493,6 @@ def main():
                 link.send(cmd)
             except Exception:
                 pass
-    if viz:
-        viz.stop_evt.set()
-        viz.join(timeout=20)
     # ---- 落盘 raw ----
     yaw, a100, d, c, p = sc.snapshot()
     np.savez_compressed(out / "raw.npz", yaw=yaw.astype(np.float32), a100=a100.astype(np.int32),
@@ -539,6 +506,11 @@ def main():
     n = write_fine_ply(out / "fine.ply", yaw_c, elev_c, dmed, args.roll, args.mount_h, not args.ccw)
     print(f"[scan] raw {len(d)} 样本 → {n} bins → {out/'fine.ply'} ({out.stat().st_size if False else (out/'fine.ply').stat().st_size/1e6:.2f} MB)")
     print(f"[scan] 输出目录: {out}")
+    try:
+        (out / "progress.json").write_text(
+            json.dumps(dict(finished=True, samples=int(len(d))), ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
     # ---- 自动后处理：裁 ±90 → 覆盖率报告 → 8 mm 体素 + 画廊 ----
     if len(d):
         try:

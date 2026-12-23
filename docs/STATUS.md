@@ -9,6 +9,8 @@
 ## 主要工具（仓库 https://github.com/HenryMakerCH/ld-scan ，已脱敏）
 `scan_low.py`（底层连续扫场，**新默认 = 外扩 ±91 + 2 趟 speed-list 10,20 ≈ 245 s**，扫完自动 postprocess；结束发 STOP 停雷达）
 `post_scan.py`（任意 run：覆盖率/端部柱间差/两趟差 + 裁 ±90 + 8 mm 体素 + 画廊）
+`tmp_reg_room.py`（天花板掀平+墙方位+k×90°+平移网格+ICP：FPFH 失败时的跨位置配准）
+`merge_multi.py` 校验用 `tmp_merge_check.py`（各片天花板/主墙平面一致性 + 两两 NN）
 `refine.py` `analyze_cloud.py` `analyze_noise.py` `level_cloud.py` `mesh_from_cloud.py` `mesh_o3d.py`
 `merge_test.py` `merge_reg.py` `merge_multi.py`（多片合并：FPFH+RANSAC 多 seed→ICP，支持 `--add dir[=T.json][@trimYaw]`）`merge3.py` `rot90.py` `bridge.py`+`web/`（旧网页）、`firmware/`、`docs/RESEARCH.md`（§1–19）
 `.venv` 由 junction 指向 `D:\hermes\ld-lidar\.venv`。诊断用 `tmp_*.py` 已提交。
@@ -19,6 +21,7 @@
 - `room_center_2`（同位置B 重影废数据：pass2 178s，yaw 映射错）、`room_center_4`（位置B 好数据，voxel 418,441）
 - `room_center_5`（更近位置，外扩 −100..+100 两趟，裁 ±90：覆盖 97.5%，两趟差中位 0.0 mm，voxel 348,764；端部 ±90 柱间差 1.0 mm 与内部一致）
 - `scans\run_20261223_221018`（新策略首扫：±91 外扩、粗 40 + 精 10 步/s、208 s；覆盖 93.4%，voxel 375,683；有丢点弱列——见 RESEARCH §20.1）
+- `scans\merge4_rs_rc1_rc5_run221018`（四片合并 merged.ply 1,232,755 点；新片 FPFH 失败→用房间坐标系配准 `tmp_reg_room.py`，§21）
 - `scans\merge_rs_rc_rc5`（三片合并：rs+rc1+rc5 → merged.ply 914,450 点；rc5→rs T 在 rc5_to_rs.json）
 
 ## 结论（详见 docs/RESEARCH.md）
@@ -31,7 +34,8 @@
 
 ## 扫描策略（§20）
 - 时间瓶颈 = LD19 点率 4.2k pts/s × 每列停留；步进/桥都不是瓶颈。
-- 新默认：`python scan_low.py`（±91 → 裁 ±90，低速 10 步/s 164 s + 中速 20 步/s 81 s）。固件速度只能 5 步/s 整数倍。
+- 新默认：`python scan_low.py`（±91 → 裁 ±90；**现在是粗扫 40 步/s 41 s + 精扫 10 步/s 162 s ≈ 208 s**）。固件速度只能 5 步/s 整数倍。
+- 实时预览已去掉，改为进度回传：stdout 每 1 s 一行 + `run/progress.json`（pass/role/yaw/pct/samples/eta/finished）。
 - 首扫后看 `post_scan` 打印的覆盖率：应 ~97%；掉太多把 `--speed-list` 改成 `10,15`。
 
 ## 待办
