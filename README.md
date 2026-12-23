@@ -24,6 +24,8 @@
 | `level_cloud.py` | 校直：天花板调平 + 主墙对齐 X 轴，输出 leveled PLY + 变换矩阵 |
 | `mesh_from_cloud.py` | 体素占据栅格 + 高斯平滑 + marching cubes → 网格（ply/obj/stl）+ 预览 |
 | `mesh_o3d.py` | open3d 法向估计 + Poisson 曲面重建 → 网格（更细更连贯） |
+| `merge_test.py` | 两个 run 合并可行性：20 mm 体素交集 + yaw 角度搜索 |
+| `merge_reg.py` | 跨位置配准：FPFH + RANSAC + ICP → 合并点云 |
 | `bridge.py` + `web/index.html` + `start.bat` | 旧版网页上位机（WS 8778 + HTTP 8777；逐站停站自动扫描） |
 | `stepper_*.py`, `step_en.py`, `move_to_zero.py` | 步进调试小工具 |
 | `ply_colorize.py`, `ply_to_json.py` | PLY 上色 / 转网页回放 JSON |
@@ -62,6 +64,7 @@ uv venv .venv && uv pip install --python .venv/Scripts/python.exe -r requirement
 - 步进控制帧 8 字节：`0xF0 <op> <int32 LE value> <speed字节> <crc8>`；
   op 0x10 相对 / 0x11 绝对 / 0x12 使能 / 0x13 设零 / 0x14 查询。
   固件 3 起 speed 字节 = 步/s ÷ 5（原 ÷25，最低 4 步/s）。
+- **MCU 选型**：ESP32-C3 **能用但单核不推荐**——单核被阻塞一下（如阻塞式步进）就全局停摆、不转发雷达数据；余量也紧。双核 ESP32 / ESP32-S3 更合适（一核 UART 采集，一核 Wi-Fi/协议），详见 `docs/RESEARCH.md` §17。
 
 ## 关键结论（详见 docs/RESEARCH.md）
 
