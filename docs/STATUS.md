@@ -18,6 +18,7 @@
 - `D:\hermes\ld-scan\scans\room_center`（位置A 中央，99.5% 覆盖，voxel 452,995）
 - `room_center_2`（同位置B 重影废数据：pass2 178s，yaw 映射错）、`room_center_4`（位置B 好数据，voxel 418,441）
 - `room_center_5`（更近位置，外扩 −100..+100 两趟，裁 ±90：覆盖 97.5%，两趟差中位 0.0 mm，voxel 348,764；端部 ±90 柱间差 1.0 mm 与内部一致）
+- `scans\run_20261223_221018`（新策略首扫：±91 外扩、粗 40 + 精 10 步/s、208 s；覆盖 93.4%，voxel 375,683；有丢点弱列——见 RESEARCH §20.1）
 - `scans\merge_rs_rc_rc5`（三片合并：rs+rc1+rc5 → merged.ply 914,450 点；rc5→rs T 在 rc5_to_rs.json）
 
 ## 结论（详见 docs/RESEARCH.md）

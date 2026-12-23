@@ -14,7 +14,7 @@
 输出目录 scans/run_<时间戳>/ : raw.npz（yaw/a100/d/c/pass）, meta.json, live_*.png, fine.ply
 
 用法:
-  python scan_low.py                                  # 默认策略：±91°（外扩 1°）2 趟 = 低速 10 + 中速 20 步/s，约 245 s
+  python scan_low.py                                  # 默认策略：±91°（外扩 1°）2 趟 = 粗扫 40 + 精扫 10 步/s，约 205 s，带实时窗口
   python scan_low.py --start -30 --end 30 --passes 1 --speed-list 10   # 小范围快速自测
   扫完自动跑 post_scan.postprocess：裁 ±90 → 覆盖率/端部/两趟报告 → 8 mm 体素 fine_voxel.ply + shots/
   速度会被固件量化到 5 步/s 的整数倍（见 eff_speed）。
@@ -225,64 +225,47 @@ def bin_grid(yaw, a100, d, ybin=0.5, ebin=0.5, min_count=1):
     return (gie + 0.5) * ebin, (giy + 0.5) * ybin, dmed, cnt
 
 
-# ---------------------------------------------------------------- 实时可视化
-class LiveViz(threading.Thread):
-    """后台线程：每 every 秒把累积数据分箱画 3D 散点并存 PNG（live=True 则尝试弹窗）"""
+# ---------------------------------------------------------------- 实时可视化（写流）
+VIZ_DTYPE = np.dtype([("yaw", "<f4"), ("a100", "<i4"), ("d", "<u2")])
 
-    def __init__(self, scanner, out_dir: Path, every=4.0, live=False):
+
+class VizFeed(threading.Thread):
+    """每 every 秒把「上次以来」的新样本（进行中趟用线性 yaw 近似）追加到 run/viz_stream.bin。
+    只做 numpy 轻活、不渲染 → 不抢采集线程的 GIL（渲染在独立进程 live_view.py 里）。
+    另写 viz_status.json（累计样本数 / 趟进度）供查看器显示。"""
+
+    def __init__(self, scanner, out_dir: Path, every=2.0):
         super().__init__(daemon=True)
         self.sc = scanner
-        self.out = out_dir
+        self.out = Path(out_dir)
         self.every = float(every)
-        self.live = live
         self.stop_evt = threading.Event()
-        self.n = 0
-        self.last_points = 0
+        self.total = 0
 
     def run(self):
-        import matplotlib
-        if not self.live:
-            matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        from matplotlib import cm
-        fig = plt.figure(figsize=(10, 7.5), dpi=110)
-        ax = fig.add_subplot(111, projection="3d")
-        cmap = plt.get_cmap("turbo")
-        while True:
-            final = self.stop_evt.wait(self.every)
-            yaw, a100, d, c, p = self.sc.snapshot()
-            if len(d) == 0:
+        f = open(self.out / "viz_stream.bin", "wb", buffering=0)
+        try:
+            while True:
+                final = self.stop_evt.wait(self.every)
+                got = self.sc.viz_new()
+                if got is not None:
+                    yaw, a100, d = got
+                    rec = np.empty(len(yaw), dtype=VIZ_DTYPE)
+                    rec["yaw"] = yaw
+                    rec["a100"] = a100
+                    rec["d"] = d
+                    f.write(rec.tobytes())
+                    self.total += len(yaw)
+                    try:
+                        (self.out / "viz_status.json").write_text(json.dumps(dict(
+                            n=self.total, passes_done=self.sc.passes_done, passes=self.sc.passes,
+                            t=round(time.time(), 1))), encoding="utf-8")
+                    except Exception:
+                        pass
                 if final:
                     break
-                continue
-            elev_c, yaw_c, dmed, cnt = bin_grid(yaw, a100, d, self.sc.ybin, self.sc.ebin)
-            if len(dmed) == 0:
-                if final:
-                    break
-                continue
-            X, Y, Z = to_xyz(yaw_c, elev_c, dmed, self.sc.roll, self.sc.mount_h, self.sc.cw)
-            # 抽稀到 ≤ 40000 点用于实时预览
-            stride = max(1, len(X) // 40000)
-            X, Y, Z, dm = X[::stride], Y[::stride], Z[::stride], dmed[::stride]
-            ax.clear()
-            ax.scatter(X, Y, Z, s=1.2, c=np.clip(dm / 3500.0, 0, 1), cmap=cmap, vmin=0, vmax=1, linewidths=0)
-            lim = 2600
-            ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_zlim(-200, lim)
-            ax.set_box_aspect((1, 1, 0.55))
-            ax.view_init(elev=25, azim=-120)
-            ax.set_title(f"low-level sweep  samples={len(d)}  bins={len(dmed)}  passes done={self.sc.passes_done}/{self.sc.passes}", fontsize=9)
-            self.n += 1
-            fp = self.out / f"live_{self.n:03d}.png"
-            try:
-                fig.savefig(fp, bbox_inches="tight")
-            except Exception as e:
-                print("[viz] save fail", e, flush=True)
-            if self.live:
-                plt.pause(0.01)
-            if final:
-                break
-        plt.close(fig)
-        self.last_points = len(d)
+        finally:
+            f.close()
 
 
 # ---------------------------------------------------------------- 扫描控制
@@ -303,6 +286,8 @@ class Sweeper:
         self._ni = 0
         self._buf = []           # [(yaw ndarray, a100 ndarray, d ndarray, c ndarray, pass int)]
         self._lock = threading.Lock()
+        self.cur = None          # 进行中趟：dict(t0, yaw_from, yaw_to, dur) → 预览用线性 yaw
+        self._viz_i = 0          # viz_stream 已消费到 link.samples 的位置
 
     # -- 日志/文本 --
     def wait_note(self, word, timeout=30.0):
@@ -316,6 +301,24 @@ class Sweeper:
                     return t, ln
             time.sleep(0.002)
         return None, ""
+
+    def viz_new(self):
+        """自上次调用以来到达的新样本 → (yaw_est, a100, d)；不在趟内的时间段丢弃"""
+        with self.link.lock:
+            new = self.link.samples[self._viz_i:]
+            self._viz_i += len(new)
+        cur = self.cur
+        if not new or cur is None:
+            return None
+        arr = np.asarray(new, dtype=np.float64)
+        dur = max(1e-6, cur["dur"])
+        frac = (arr[:, 0] - cur["t0"]) / dur
+        sel = (frac >= 0.0) & (frac <= 1.0)
+        if not sel.any():
+            return None
+        a = arr[sel]
+        yaw = cur["yaw_from"] + (cur["yaw_to"] - cur["yaw_from"]) * frac[sel]
+        return yaw, a[:, 1].astype(np.int32), a[:, 2].astype(np.uint16)
 
     def snapshot(self):
         with self._lock:
@@ -343,6 +346,8 @@ class Sweeper:
         steps_to = int(round(yaw_to * STEPS_PER_REV / 360.0))
         with self.link.lock:
             k0 = len(self.link.samples)
+        self.cur = dict(t0=time.perf_counter(), yaw_from=float(yaw_from), yaw_to=float(yaw_to),
+                        dur=abs(steps_to - steps_from) / max(1, eff_speed(speed)))
         self.link.send(stepper_frame(OP_ABS, steps_to, speed))
         expected = abs(steps_to - steps_from) / max(1, eff_speed(speed)) + 3.0
         t_done, note = self.wait_note("done", max(30.0, expected * 1.5 + 10))
@@ -357,6 +362,7 @@ class Sweeper:
             pos = int(parts.get("pos", str(steps_to)))
         except Exception:
             pass
+        self.cur = None
         dur = max(1e-6, ms / 1000.0)
         t_start = t_done - dur
         with self.link.lock:
@@ -378,17 +384,29 @@ class Sweeper:
         c = arr[:, 3].astype(np.int64)
         return yaw, a100, d, c, len(arr), ms
 
-    def run(self, start, end, viz: LiveViz | None):
+    def run(self, start, end, viz=None):
         link = self.link
         print(f"[scan] 等连接 {link.host}:{link.port} ...", flush=True)
         if not link.ready.wait(10.0):
             raise RuntimeError("连不上 ESP32 Wi-Fi 桥")
-        try:
-            link.send(START_CMD)                    # 雷达启动（已在转也没关系）
-            if not self.rpm_list:
-                link.send(make_speed_cmd(420 * 6))  # 回溯默认 420 rpm（上次扫描可能停在别的转速）
-        except Exception:
-            pass
+        # 雷达启动 + 确认有数据流（LD19 卡停态时第一个 54 A0 常常不转，要再发一次）
+        for attempt in range(3):
+            try:
+                link.send(START_CMD)
+                if not self.rpm_list:
+                    link.send(make_speed_cmd(420 * 6))   # 回溯默认 420 rpm（上次扫描可能停在别的转速）
+            except Exception:
+                pass
+            f0 = link.frames
+            t_w = time.time()
+            while time.time() - t_w < 1.5 and link.frames <= f0:
+                time.sleep(0.05)
+            if link.frames > f0:
+                print(f"[scan] 雷达有数据流（第 {attempt+1} 次 START 生效）", flush=True)
+                break
+            print(f"[scan] 雷达无数据，重发 54 A0（{attempt+1}/3）", flush=True)
+        else:
+            print("[scan] ⚠ 雷达一直没数据：可能卡在停止态 → 拔雷达 5V 两秒重上电", flush=True)
         link.send(stepper_frame(OP_EN, 1))
         time.sleep(0.15)
         link.send(stepper_frame(OP_ZERO))           # 当前位置 = 0°
@@ -412,7 +430,8 @@ class Sweeper:
             self.passes_done = k + 1
             rate = n / max(1e-6, ms / 1000.0)
             self.pass_info.append(dict(pass_=k + 1, yaw_from=cur, yaw_to=tgt, rpm=rpm, speed=spd, n=n, ms=ms))
-            print(f"[scan] pass {k+1}/{self.passes}: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
+            role = "粗扫" if eff_speed(spd) >= 30 else "精扫"
+            print(f"[scan] pass {k+1}/{self.passes} [{role}]: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
             cur = tgt
         # 回 0，关电机，停雷达
         self.move_abs(0.0, max(self.speed, 1000))
@@ -455,7 +474,7 @@ def main():
     ap.add_argument("--passes", type=int, default=2, help="往返趟数（每趟 180°）")
     ap.add_argument("--speed", type=int, default=100, help="平台步/s（固件最小 100）")
     ap.add_argument("--rpm-list", default="", help="每趟雷达转速(转/分, 逗号分隔轮换)，如 420,300,180,120")
-    ap.add_argument("--speed-list", default="10,20", help="每趟云台速度(步/s, 逗号分隔轮换；固件量化到 5 步/s 倍数)：默认低速 10 + 中速 20")
+    ap.add_argument("--speed-list", default="40,10", help="每趟云台速度(步/s, 逗号分隔；固件量化到 5)：默认 40 粗扫 + 10 精扫")
     ap.add_argument("--roll", type=float, default=180.0)
     ap.add_argument("--mount-h", type=float, default=90.0)
     ap.add_argument("--ccw", action="store_true", help="雷达仰角方向反过来")
@@ -463,7 +482,8 @@ def main():
     ap.add_argument("--ebin", type=float, default=0.5, help="仰角分箱(°)")
     ap.add_argument("--out", default="", help="输出目录（默认 scans/run_时间戳）")
     ap.add_argument("--snap-every", type=float, default=4.0, help="实时截图间隔 s（0=不截）")
-    ap.add_argument("--live", action="store_true", help="弹 matplotlib 窗口实时看（默认只存 PNG）")
+    ap.add_argument("--live", action=argparse.BooleanOptionalAction, default=True,
+                    help="弹本地预览窗口（live_view.py，默认开；--no-live 只存 PNG）")
     args = ap.parse_args()
 
     out = Path(args.out) if args.out else HERE / "scans" / time.strftime("run_%Y%m%d_%H%M%S")
@@ -473,8 +493,19 @@ def main():
     sc = Sweeper(link, args)
     viz = None
     if args.snap_every > 0 or args.live:
-        viz = LiveViz(sc, out, every=max(0.5, args.snap_every), live=args.live)
+        viz = VizFeed(sc, out, every=max(0.5, args.snap_every))
         viz.start()
+        try:
+            import subprocess
+            import sys
+            cmd = [sys.executable, str(HERE / "live_view.py"), str(out),
+                   "--every", str(max(0.5, args.snap_every))]
+            if not args.live:
+                cmd.append("--headless")
+            subprocess.Popen(cmd, close_fds=True)
+            print("[scan] 实时预览%s已启动（live_view.py 独立进程）" % ("窗口" if args.live else "PNG 后台"), flush=True)
+        except Exception as e:
+            print(f"[scan] live_view 启动失败: {e}", flush=True)
     t0 = time.perf_counter()
     try:
         sc.run(args.start, args.end, viz)
