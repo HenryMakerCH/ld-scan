@@ -7,7 +7,8 @@
 - 步进 1600 步/s 来回不丢步（用户实测）→ 排除丢步/力矩问题。
 
 ## 主要工具（仓库 https://github.com/HenryMakerCH/ld-scan ，已脱敏）
-`scan_low.py`（底层连续扫场，旗舰 `--passes 2 --speed 10`，可 `--start/--end`；结束发 STOP 停雷达）
+`scan_low.py`（底层连续扫场，**新默认 = 外扩 ±91 + 2 趟 speed-list 10,20 ≈ 245 s**，扫完自动 postprocess；结束发 STOP 停雷达）
+`post_scan.py`（任意 run：覆盖率/端部柱间差/两趟差 + 裁 ±90 + 8 mm 体素 + 画廊）
 `refine.py` `analyze_cloud.py` `analyze_noise.py` `level_cloud.py` `mesh_from_cloud.py` `mesh_o3d.py`
 `merge_test.py` `merge_reg.py` `merge_multi.py`（多片合并：FPFH+RANSAC 多 seed→ICP，支持 `--add dir[=T.json][@trimYaw]`）`merge3.py` `rot90.py` `bridge.py`+`web/`（旧网页）、`firmware/`、`docs/RESEARCH.md`（§1–19）
 `.venv` 由 junction 指向 `D:\hermes\ld-lidar\.venv`。诊断用 `tmp_*.py` 已提交。
@@ -27,9 +28,15 @@
 - rc2 重影原因：pass2 慢了 11%（178 s vs 160 s）+ 到达时间抖动 → yaw 线性映射失真。
 - 三片跨位置合并（§19）：rc5→rs FPFH 三 seed 同解（yaw 81.6°、pitch −2.1°、roll −0.4°，平移 (−570,−1285,−48)）；以 rs∪rc1 为目标再 ICP 精修后天花板偏距差 41.5→17.9 mm、法向 1.01→0.82°，主墙偏距差 12→27 mm（两面不能同时对上）→ 残差 ~20 mm ≈ 天花板波纹量级，已达跨位置配准极限。
 
+## 扫描策略（§20）
+- 时间瓶颈 = LD19 点率 4.2k pts/s × 每列停留；步进/桥都不是瓶颈。
+- 新默认：`python scan_low.py`（±91 → 裁 ±90，低速 10 步/s 164 s + 中速 20 步/s 81 s）。固件速度只能 5 步/s 整数倍。
+- 首扫后看 `post_scan` 打印的覆盖率：应 ~97%；掉太多把 `--speed-list` 改成 `10,15`。
+
 ## 待办
 1. 磁编码器到货后装绝对角闭环，重标定仰角/分支不对称。
 2. ~~`room_center_5` 的 ±90 端质量~~ 已查（无端部劣化）；~~三片合并~~ 已完成（§19）。剩余：rc5 是否有 rc4 那个 x=0 地面台阶未查。
 3. autoStart=false 固件已烧：上电不转已验证；雷达卡停态需用户断电重启后再验 `54 A0` 启动。
 4. VREF 无万用表未测（1600 步/s 不丢说明够用）。
 5. 仓库里 tmp_*.py 诊断脚本较多，可择机清理。
+6. 下次扫描按新默认（±91 + 10/20 步/s）跑，用 post_scan 的覆盖率核对 ~97% 预期。

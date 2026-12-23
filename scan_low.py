@@ -14,8 +14,10 @@
 输出目录 scans/run_<时间戳>/ : raw.npz（yaw/a100/d/c/pass）, meta.json, live_*.png, fine.ply
 
 用法:
-  python scan_low.py --passes 6                       # ±90°, 6 趟接力（约 100 s）
-  python scan_low.py --start -30 --end 30 --passes 1  # 小范围快速自测
+  python scan_low.py                                  # 默认策略：±91°（外扩 1°）2 趟 = 低速 10 + 中速 20 步/s，约 245 s
+  python scan_low.py --start -30 --end 30 --passes 1 --speed-list 10   # 小范围快速自测
+  扫完自动跑 post_scan.postprocess：裁 ±90 → 覆盖率/端部/两趟报告 → 8 mm 体素 fine_voxel.ply + shots/
+  速度会被固件量化到 5 步/s 的整数倍（见 eff_speed）。
 """
 import argparse
 import json
@@ -50,6 +52,11 @@ def crc8(data: bytes) -> int:
         for _ in range(8):
             c = ((c << 1) ^ 0x4D) & 0xFF if (c & 0x80) else ((c << 1) & 0xFF)
     return c
+
+
+def eff_speed(speed: int) -> int:
+    """固件把速度量化到 5 步/s 的整数倍：byte = round(speed/5)，实际 = byte*5（最小 5）"""
+    return 0 if speed <= 0 else max(1, min(255, round(speed / 5))) * 5
 
 
 def stepper_frame(op: int, value: int = 0, speed: int = 0) -> bytes:
@@ -337,7 +344,7 @@ class Sweeper:
         with self.link.lock:
             k0 = len(self.link.samples)
         self.link.send(stepper_frame(OP_ABS, steps_to, speed))
-        expected = abs(steps_to - steps_from) / max(1, speed) + 3.0
+        expected = abs(steps_to - steps_from) / max(1, eff_speed(speed)) + 3.0
         t_done, note = self.wait_note("done", max(30.0, expected * 1.5 + 10))
         if t_done is None:
             raise RuntimeError("扫场超时（没收到 #STEP done）")
@@ -405,7 +412,7 @@ class Sweeper:
             self.passes_done = k + 1
             rate = n / max(1e-6, ms / 1000.0)
             self.pass_info.append(dict(pass_=k + 1, yaw_from=cur, yaw_to=tgt, rpm=rpm, speed=spd, n=n, ms=ms))
-            print(f"[scan] pass {k+1}/{self.passes}: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={spd}", flush=True)
+            print(f"[scan] pass {k+1}/{self.passes}: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
             cur = tgt
         # 回 0，关电机，停雷达
         self.move_abs(0.0, max(self.speed, 1000))
@@ -443,12 +450,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="192.168.1.101")
     ap.add_argument("--port", type=int, default=8889)
-    ap.add_argument("--start", type=float, default=-90.0)
-    ap.add_argument("--end", type=float, default=90.0)
+    ap.add_argument("--start", type=float, default=-91.0, help="外扩 1°：端点落在外侧，后处理裁 ±90")
+    ap.add_argument("--end", type=float, default=91.0)
     ap.add_argument("--passes", type=int, default=2, help="往返趟数（每趟 180°）")
     ap.add_argument("--speed", type=int, default=100, help="平台步/s（固件最小 100）")
     ap.add_argument("--rpm-list", default="", help="每趟雷达转速(转/分, 逗号分隔轮换)，如 420,300,180,120")
-    ap.add_argument("--speed-list", default="", help="每趟云台速度(步/s, 逗号分隔轮换)，如 100,125,150,175")
+    ap.add_argument("--speed-list", default="10,20", help="每趟云台速度(步/s, 逗号分隔轮换；固件量化到 5 步/s 倍数)：默认低速 10 + 中速 20")
     ap.add_argument("--roll", type=float, default=180.0)
     ap.add_argument("--mount-h", type=float, default=90.0)
     ap.add_argument("--ccw", action="store_true", help="雷达仰角方向反过来")
@@ -501,6 +508,13 @@ def main():
     n = write_fine_ply(out / "fine.ply", yaw_c, elev_c, dmed, args.roll, args.mount_h, not args.ccw)
     print(f"[scan] raw {len(d)} 样本 → {n} bins → {out/'fine.ply'} ({out.stat().st_size if False else (out/'fine.ply').stat().st_size/1e6:.2f} MB)")
     print(f"[scan] 输出目录: {out}")
+    # ---- 自动后处理：裁 ±90 → 覆盖率报告 → 8 mm 体素 + 画廊 ----
+    if len(d):
+        try:
+            from post_scan import postprocess
+            postprocess(out, trim_yaw=90.0, voxel=8.0)
+        except Exception as e:
+            print(f"[scan] 后处理失败（可手动 python post_scan.py {out}）: {e}")
     link.stop_evt.set()
 
 
