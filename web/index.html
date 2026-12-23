@@ -1,0 +1,1171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dToF 360° 雷达可视化 · LD/STL 协议</title>
+<style>
+  :root{
+    --bg:#070b12; --panel:#0d1522; --panel2:#0a111c; --line:#1c2a3d; --line2:#243549;
+    --fg:#dbe7f5; --dim:#7c90a8; --dim2:#5d7288;
+    --acc:#2fd0ff; --ok:#2fe08a; --warn:#ffb020; --err:#ff5f70;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg); color:var(--fg); overflow:hidden;
+    font:13.5px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    display:flex; flex-direction:column; user-select:none;
+  }
+  header{
+    flex:0 0 auto; display:flex; align-items:center; gap:12px;
+    height:50px; padding:0 16px;
+    background:linear-gradient(180deg,#101a28,#0b131f);
+    border-bottom:1px solid var(--line);
+  }
+  #dot{width:9px;height:9px;border-radius:50%;background:#3c4c63;flex:0 0 auto;transition:.2s}
+  #dot.on{background:var(--ok);box-shadow:0 0 9px var(--ok)}
+  #dot.live{background:var(--acc);box-shadow:0 0 10px var(--acc);animation:pulse 1.3s infinite}
+  #dot.err{background:var(--err);box-shadow:0 0 9px var(--err)}
+  @keyframes pulse{50%{opacity:.4}}
+  header h1{font-size:14.5px;font-weight:600;letter-spacing:.4px;margin:0;white-space:nowrap}
+  header h1 small{color:var(--dim2);font-weight:400;font-size:11.5px;margin-left:8px}
+  .chips{display:flex;gap:8px;margin-left:auto;align-items:center}
+  .chip{
+    font:11.5px/1 ui-monospace,Consolas,monospace; color:var(--dim);
+    border:1px solid var(--line); border-radius:20px; padding:6px 10px;
+    background:#0a121d; white-space:nowrap;
+  }
+  .chip b{color:var(--acc);font-weight:500}
+  #hdrState{font:11.5px ui-monospace,Consolas,monospace;color:var(--dim)}
+  @media (max-width:1180px){ #hdrState{display:none} header h1 small{display:none} }
+  @media (max-width:980px){ .chip{display:none} }
+
+  main{flex:1;display:flex;min-height:0}
+  aside{
+    flex:0 0 276px; background:var(--panel); border-right:1px solid var(--line);
+    overflow-y:auto; padding:12px; display:flex; flex-direction:column; gap:11px;
+  }
+  .grp{border:1px solid var(--line); border-radius:9px; padding:10px 11px; background:var(--panel2)}
+  .grp>h2{
+    font-size:10.5px; margin:0 0 8px; color:var(--dim2); font-weight:700;
+    letter-spacing:1.4px; text-transform:uppercase;
+  }
+  label.row{display:flex;align-items:center;justify-content:space-between;gap:8px;
+            margin:6px 0;font-size:12.5px;color:#a8bcd4}
+  label.row .v{font:12px ui-monospace,Consolas,monospace;color:var(--acc);min-width:62px;text-align:right}
+  input[type=range]{width:100%;accent-color:var(--acc);height:16px;margin:0}
+  select{
+    width:100%; background:#080e17; color:var(--fg); border:1px solid var(--line2);
+    border-radius:5px; padding:5px 6px; font:inherit; font-size:12.5px;
+  }
+  input[type=checkbox]{accent-color:var(--acc);width:14px;height:14px;margin:0}
+  button{
+    width:100%; background:#15263a; color:var(--fg); border:1px solid #26425f;
+    border-radius:6px; padding:7px 9px; font:inherit; font-size:12.5px; cursor:pointer;
+    transition:.14s;
+  }
+  button:hover:not(:disabled){background:#1c3450;border-color:#376690}
+  button:active:not(:disabled){transform:translateY(1px)}
+  button:disabled{opacity:.36;cursor:not-allowed}
+  button.primary{background:#0d5c8b;border-color:#1b88c7;font-weight:600}
+  button.primary:hover:not(:disabled){background:#1074ac}
+  button.danger{background:#3d1420;border-color:#6d2333;color:#ffb3bd}
+  button.ghost{background:#0c141f}
+  .btn2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .seg{display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;margin-bottom:8px}
+  .seg button{padding:6px 2px;font-size:11.5px;background:#0c141f;border-color:var(--line)}
+  .seg button.sel{background:#0e3b57;border-color:#1f7fb0;color:#9fe6ff}
+  button.go{background:#0e3d2a;border-color:#1c7d55;color:#9df0c6;font-weight:600}
+  button.go:hover:not(:disabled){background:#125139;border-color:#22a06d}
+  button.hold{background:#3a2a10;border-color:#8a6218;color:#ffd58a;font-weight:600}
+  button.hold:hover:not(:disabled){background:#4a3514;border-color:#b07f1f}
+  #motorState{font:11.5px ui-monospace,Consolas,monospace;color:var(--dim2);margin-top:7px;transition:.2s}
+  #motorState.run{color:var(--ok)}
+  #motorState.stop{color:var(--warn)}
+  #speedHint{font:11px ui-monospace,Consolas,monospace;color:var(--dim2);margin-top:6px}
+
+  #stats{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;
+         font:11.5px ui-monospace,Consolas,monospace}
+  #stats div{display:flex;justify-content:space-between;gap:4px;border-bottom:1px dashed #162433;padding-bottom:2px}
+  #stats span{color:var(--dim2)}
+  #stats b{color:var(--acc);font-weight:500}
+  #stats .full{grid-column:1/-1}
+  #msg{font-size:11.5px;color:var(--dim);line-height:1.5;min-height:1.5em;word-break:break-all}
+
+  section#stage{flex:1;position:relative;min-width:0;background:#05090f}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  #hud{
+    position:absolute;left:14px;bottom:11px;font:11px/1.7 ui-monospace,Consolas,monospace;
+    color:#57738e;pointer-events:none;white-space:pre;
+  }
+  #tip{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+       padding:24px;pointer-events:none;text-align:center}
+  #tip .box{
+    max-width:540px;background:rgba(13,21,34,.94);border:1px solid var(--line);
+    border-radius:11px;padding:18px 22px;color:#9db1c8;font-size:13px;line-height:1.9;
+    box-shadow:0 20px 60px rgba(0,0,0,.5);
+  }
+  #tip .box b{color:var(--fg)}
+  #tip .box code{background:#070d16;color:var(--acc);padding:1px 5px;border-radius:3px;
+                 font:12px ui-monospace,Consolas,monospace}
+  #tip.hide{display:none}
+  ::-webkit-scrollbar{width:8px}
+  ::-webkit-scrollbar-thumb{background:#1d2b3e;border-radius:4px}
+</style>
+</head>
+<body>
+
+<header>
+  <div id="dot"></div>
+  <h1>dToF 360° 雷达可视化<small>LD/STL 兼容协议 · 47B 帧 · 230400 8N1</small></h1>
+  <div class="chips">
+    <div class="chip">帧率 <b id="cFps">—</b></div>
+    <div class="chip">转速 <b id="cRpm">—</b></div>
+    <div class="chip">点/秒 <b id="cPps">—</b></div>
+    <div class="chip" id="hdrState">未连接</div>
+  </div>
+</header>
+
+<main>
+<aside>
+  <div class="grp">
+    <h2>数据源</h2>
+    <div class="seg">
+      <button data-mode="ws" id="mWs" class="sel">桥接</button>
+      <button data-mode="serial" id="mSerial">串口</button>
+      <button data-mode="sim" id="mSim">模拟</button>
+    </div>
+
+    <div id="paneWs">
+      <label class="row">WebSocket <span class="v" id="vWs">:8778</span></label>
+      <button id="btnWs" class="primary">连接桥接服务</button>
+    </div>
+
+    <div id="paneSerial" style="display:none">
+      <label class="row">端口 <span class="v" id="vPort">未选</span></label>
+      <select id="portSel" style="margin-bottom:6px">
+        <option value="">— 尚未授权端口 —</option>
+      </select>
+      <div class="btn2" style="margin-bottom:6px">
+        <button id="btnAddPort" class="ghost">选择端口</button>
+        <button id="btnRefresh" class="ghost">刷新</button>
+      </div>
+      <label class="row">波特率
+        <select id="baud" style="width:120px">
+          <option value="230400" selected>230400</option>
+          <option value="921600">921600</option>
+          <option value="460800">460800</option>
+          <option value="115200">115200</option>
+          <option value="1500000">1500000</option>
+        </select>
+      </label>
+      <button id="btnConn" class="primary">连接串口</button>
+    </div>
+
+    <div style="margin-top:8px" id="msg">等待连接…</div>
+  </div>
+
+  <div class="grp">
+    <h2>电机</h2>
+    <div class="btn2">
+      <button id="btnMotorStart" class="go" disabled>▶ 启动</button>
+      <button id="btnMotorStop" class="hold" disabled>⏸ 暂停</button>
+    </div>
+    <div id="motorState">电机：未连接</div>
+    <div style="height:8px"></div>
+    <label class="row">转速
+      <select id="speedSel" style="width:142px" disabled>
+        <option value="2880">8 Hz · 480 rpm</option>
+        <option value="2518" selected>7 Hz · 420 rpm</option>
+        <option value="2160">6 Hz · 360 rpm</option>
+        <option value="1440">4 Hz · 240 rpm</option>
+        <option value="720">2 Hz · 120 rpm</option>
+      </select>
+    </label>
+    <div id="speedHint">转得慢 → 每圈点更密、角度更细</div>
+  </div>
+
+  <div class="grp">
+    <h2>显示</h2>
+    <label class="row">最大距离 <span class="v" id="vRange">3500 mm</span></label>
+    <input type="range" id="range" min="500" max="12000" step="100" value="3500">
+    <label class="row">最小置信度 <span class="v" id="vConf">10</span></label>
+    <input type="range" id="conf" min="0" max="255" step="1" value="10">
+    <label class="row">点大小 <span class="v" id="vSize">2 px</span></label>
+    <input type="range" id="psize" min="1" max="6" step="1" value="2">
+    <label class="row">拖尾
+      <select id="trailMode" style="width:126px">
+        <option value="long" selected>长拖尾 2.5s</option>
+        <option value="rev">单圈（随转速）</option>
+        <option value="off">不衰减</option>
+      </select>
+    </label>
+    <label class="row">顺时针 <input type="checkbox" id="cw" checked></label>
+    <label class="row">扫描光束 <input type="checkbox" id="beam" checked></label>
+    <label class="row">距离环 <input type="checkbox" id="rings" checked></label>
+    <div style="height:5px"></div>
+    <button id="btnClear" class="ghost">清空点云 / 计数</button>
+  </div>
+
+  <div class="grp">
+    <h2>3D / 安装</h2>
+    <div class="seg" style="grid-template-columns:1fr 1fr;margin-bottom:9px">
+      <button id="vPolar">极视</button>
+      <button id="v3d" class="sel">3D</button>
+    </div>
+    <label class="row">安装高度 <span class="v" id="vMount">90 mm</span></label>
+    <input type="range" id="mount" min="0" max="400" step="5" value="90">
+    <label class="row">画面旋转 <span class="v" id="vRoll">180°</span></label>
+    <input type="range" id="roll" min="-180" max="180" step="1" value="180">
+    <label class="row">云台角 <span class="v" id="vYaw">0°</span></label>
+    <input type="range" id="yawW" min="0" max="360" step="1" value="0">
+    <div class="btn2">
+      <button id="btnSnap" class="ghost">累加切片</button>
+      <button id="btnCloudClr" class="ghost">清空点云</button>
+    </div>
+    <div id="cloudInfo">累积 0 点 · 转动支架后再点「累加切片」</div>
+  </div>
+
+  <div class="grp">
+    <h2>自动扫描（第二轴步进）</h2>
+    <div class="row" style="display:flex;gap:6px;align-items:center">
+      <span>起</span><input type="number" id="sStart" value="-90" step="5" style="width:58px">
+      <span>止</span><input type="number" id="sEnd" value="90" step="5" style="width:58px">
+      <span>步进</span><input type="number" id="sStep" value="15" step="5" min="1" style="width:52px">
+    </div>
+    <div class="row" style="display:flex;gap:6px;align-items:center;margin-top:6px">
+      <span>每站圈数</span><input type="number" id="sRevs" value="3" min="1" max="20" style="width:48px">
+      <select id="sMode" style="width:92px">
+        <option value="median" selected>中位数</option>
+        <option value="all">全量累加</option>
+      </select>
+    </div>
+    <div class="btn2" style="margin-top:8px">
+      <button id="btnScan" class="go">开始扫描</button>
+      <button id="btnScanStop" class="hold" disabled>停止</button>
+    </div>
+    <div id="scanInfo">起始位置为 0°，正负 90° 扫；扫完回 0° 并导出 PLY</div>
+  </div>
+
+  <div class="grp">
+    <h2>统计</h2>
+    <div id="stats">
+      <div><span>帧率</span><b id="sFps">—</b></div>
+      <div><span>转速</span><b id="sRpm">—</b></div>
+      <div><span>点/秒</span><b id="sPps">—</b></div>
+      <div><span>累计帧</span><b id="sFrames">0</b></div>
+      <div><span>近</span><b id="sNear">—</b></div>
+      <div><span>远</span><b id="sFar">—</b></div>
+      <div><span>点数/圈</span><b id="sPerRev">—</b></div>
+      <div><span>CRC 错</span><b id="sCrc">0</b></div>
+      <div class="full"><span>码率</span><b id="sRate">—</b></div>
+    </div>
+  </div>
+
+  <div class="grp">
+    <h2>导出</h2>
+    <div class="btn2">
+      <button id="btnCsv">CSV</button>
+      <button id="btnPng">截图 PNG</button>
+    </div>
+  </div>
+</aside>
+
+<section id="stage">
+  <canvas id="grid"></canvas>
+  <canvas id="pts"></canvas>
+  <canvas id="fx"></canvas>
+  <div id="hud"></div>
+  <div id="tip"><div class="box" id="tipBox">
+    <b>还没有连上雷达</b><br>
+    本机已装桥接服务时：直接点左侧 <code>连接桥接服务</code>（默认 <code>ws://127.0.0.1:8778</code>）。<br>
+    也可以切到 <code>串口</code> 用浏览器 Web Serial 直连（Chrome / Edge，localhost 或 https 下可用）。<br>
+    没有硬件时点 <code>模拟</code> 预览界面。
+  </div></div>
+</section>
+</main>
+
+<script>
+'use strict';
+
+/* ============================== 常量 ============================== */
+const FRAME_LEN = 47, N_PTS = 12, BINS = 3600;             // 0.1° 一格（够细，能看出转速变化带来的点密度差异）
+const START_CMD = new Uint8Array([0x54,0xA0,0x04,0x00,0x00,0x00,0x00,0x5E]);
+const STOP_CMD  = new Uint8Array([0x54,0xA1,0x04,0x00,0x00,0x00,0x00,0x4A]);
+function speedCmd(dps) {                    // A2 设转速: 54 A2 04 <dps 小端 2B> 00 00 <CRC8>
+  const b = new Uint8Array(8);
+  b[0] = 0x54; b[1] = 0xA2; b[2] = 0x04;
+  b[3] = dps & 0xFF; b[4] = (dps >> 8) & 0xFF;
+  b[7] = crc8(b, 0, 7);
+  return b;
+}
+const WS_PORT = 8778;
+
+const CRC_TABLE = new Uint8Array([
+  0x00,0x4d,0x9a,0xd7,0x79,0x34,0xe3,0xae,0xf2,0xbf,0x68,0x25,0x8b,0xc6,0x11,0x5c,
+  0xa9,0xe4,0x33,0x7e,0xd0,0x9d,0x4a,0x07,0x5b,0x16,0xc1,0x8c,0x22,0x6f,0xb8,0xf5,
+  0x1f,0x52,0x85,0xc8,0x66,0x2b,0xfc,0xb1,0xed,0xa0,0x77,0x3a,0x94,0xd9,0x0e,0x43,
+  0xb6,0xfb,0x2c,0x61,0xcf,0x82,0x55,0x18,0x44,0x09,0xde,0x93,0x3d,0x70,0xa7,0xea,
+  0x3e,0x73,0xa4,0xe9,0x47,0x0a,0xdd,0x90,0xcc,0x81,0x56,0x1b,0xb5,0xf8,0x2f,0x62,
+  0x97,0xda,0x0d,0x40,0xee,0xa3,0x74,0x39,0x65,0x28,0xff,0xb2,0x1c,0x51,0x86,0xcb,
+  0x21,0x6c,0xbb,0xf6,0x58,0x15,0xc2,0x8f,0xd3,0x9e,0x49,0x04,0xaa,0xe7,0x30,0x7d,
+  0x88,0xc5,0x12,0x5f,0xf1,0xbc,0x6b,0x26,0x7a,0x37,0xe0,0xad,0x03,0x4e,0x99,0xd4,
+  0x7c,0x31,0xe6,0xab,0x05,0x48,0x9f,0xd2,0x8e,0xc3,0x14,0x59,0xf7,0xba,0x6d,0x20,
+  0xd5,0x98,0x4f,0x02,0xac,0xe1,0x36,0x7b,0x27,0x6a,0xbd,0xf0,0x5e,0x13,0xc4,0x89,
+  0x63,0x2e,0xf9,0xb4,0x1a,0x57,0x80,0xcd,0x91,0xdc,0x0b,0x46,0xe8,0xa5,0x72,0x3f,
+  0xca,0x87,0x50,0x1d,0xb3,0xfe,0x29,0x64,0x38,0x75,0xa2,0xef,0x41,0x0c,0xdb,0x96,
+  0x42,0x0f,0xd8,0x95,0x3b,0x76,0xa1,0xec,0xb0,0xfd,0x2a,0x67,0xc9,0x84,0x53,0x1e,
+  0xeb,0xa6,0x71,0x3c,0x92,0xdf,0x08,0x45,0x19,0x54,0x83,0xce,0x60,0x2d,0xfa,0xb7,
+  0x5d,0x10,0xc7,0x8a,0x24,0x69,0xbe,0xf3,0xaf,0xe2,0x35,0x78,0xd6,0x9b,0x4c,0x01,
+  0xf4,0xb9,0x6e,0x23,0x8d,0xc0,0x17,0x5a,0x06,0x4b,0x9c,0xd1,0x7f,0x32,0xe5,0xa8
+]);
+const crc8 = (b, o, n) => { let c = 0; for (let i = 0; i < n; i++) c = CRC_TABLE[(c ^ b[o + i]) & 0xFF]; return c; };
+
+const $ = id => document.getElementById(id);
+
+/* ============================== 状态 ============================== */
+const S = {
+  mode: 'ws',                 // ws | serial | sim
+  link: { ws: false, serial: false, sim: false },
+  port: null, reader: null, ws: null,
+  dist: new Float32Array(BINS),
+  conf: new Uint8Array(BINS),
+  stamp: new Float64Array(BINS),
+  maxRange: 3500, minConf: 10, pointSize: 2,
+  trailMode: 'long', cw: true, beam: true, rings: true,   // 拖尾: long=2.5s / rev=约一圈 / off=不衰减
+  records: [], recLimit: 400000,
+  frames: 0, crcErr: 0, bytes: 0, speed: 0, ptsTotal: 0,
+  lastPointAt: 0, sweepDeg: 0,
+  errFlash: null,
+  dpsSynced: false,
+  wsManual: false,
+  motor: null,                // 'run' | 'stop' | null
+  /* --- 3D / 竖直安装 --- */
+  view: '3d',                 // 'polar' | '3d'
+  roll: 180,                  // 画面内旋转（把扇面摆正），度（竖直安装默认上下翻转 180°）
+  mountH: 90,                 // 传感器中心离桌面高度 mm
+  yawDeg: 0,                  // 云台水平角（累加切片用），度
+  cloud: [],                  // 累积点云扁平数组 [x,y,z,d, ...] 世界坐标 mm
+  cloudMax: 2000000,          // 50 万点容量（最精细扫描 181 站×~700 点≈12.6 万点）
+  scan: { running: false },
+  cam: { yaw: -0.55, pitch: 0.42, dist: 3600 },
+};
+
+/* ============================== 画布 ============================== */
+const cGrid = $('grid'), ctxG = cGrid.getContext('2d');
+const cPts  = $('pts'),  ctxP  = cPts.getContext('2d');
+const cFx   = $('fx'),   ctxF  = cFx.getContext('2d');
+let W = 0, H = 0, DPR = 1, L = { cx: 0, cy: 0, R: 0 };
+
+function resize() {
+  const r = $('stage').getBoundingClientRect();
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.max(240, r.width); H = Math.max(240, r.height);
+  for (const c of [cGrid, cPts, cFx]) {
+    c.width = Math.round(W * DPR); c.height = Math.round(H * DPR);
+    c.getContext('2d').setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  L.cx = W / 2; L.cy = H / 2; L.R = Math.min(W, H) / 2 - 30;
+  drawGrid();
+  ctxP.clearRect(0, 0, W, H);
+  ctxF.clearRect(0, 0, W, H);
+}
+window.addEventListener('resize', resize);
+
+function drawGrid() {
+  const { cx, cy, R } = L;
+  ctxG.clearRect(0, 0, W, H);
+
+  const ringCount = 5;
+  for (let k = 1; k <= ringCount; k++) {
+    const r = R * k / ringCount;
+    ctxG.beginPath(); ctxG.arc(cx, cy, r, 0, Math.PI * 2);
+    ctxG.lineWidth = 1;
+    ctxG.strokeStyle = k === ringCount ? 'rgba(110,152,214,.35)' : 'rgba(110,152,214,.13)';
+    ctxG.stroke();
+    if (S.rings) {
+      const mm = Math.round(S.maxRange * k / ringCount);
+      ctxG.fillStyle = 'rgba(140,175,220,.5)';
+      ctxG.font = '10.5px ui-monospace,Consolas,monospace';
+      ctxG.fillText(mm >= 1000 ? (mm / 1000).toFixed(2) + ' m' : mm + ' mm', cx + 6, cy - r - 4);
+    }
+  }
+  ctxG.beginPath();
+  ctxG.moveTo(cx - R, cy); ctxG.lineTo(cx + R, cy);
+  ctxG.moveTo(cx, cy - R); ctxG.lineTo(cx, cy + R);
+  ctxG.strokeStyle = 'rgba(110,152,214,.10)';
+  ctxG.stroke();
+
+  ctxG.font = '11px ui-monospace,Consolas,monospace';
+  ctxG.textAlign = 'center'; ctxG.textBaseline = 'middle';
+  for (let a = 0; a < 360; a += 30) {
+    const rad = (a - 90) * Math.PI / 180;
+    ctxG.beginPath();
+    ctxG.moveTo(cx + Math.cos(rad) * (R + 3), cy + Math.sin(rad) * (R + 3));
+    ctxG.lineTo(cx + Math.cos(rad) * (R + 10), cy + Math.sin(rad) * (R + 10));
+    ctxG.strokeStyle = 'rgba(110,152,214,.45)';
+    ctxG.stroke();
+    ctxG.fillStyle = 'rgba(140,175,220,.62)';
+    ctxG.fillText(a + '°', cx + Math.cos(rad) * (R + 21), cy + Math.sin(rad) * (R + 21));
+  }
+  ctxG.beginPath(); ctxG.arc(cx, cy, 2.5, 0, Math.PI * 2);
+  ctxG.fillStyle = 'rgba(140,175,220,.7)'; ctxG.fill();
+  ctxG.textAlign = 'start'; ctxG.textBaseline = 'alphabetic';
+}
+
+/* 距离色带：近暖远冷 */
+const COLORS = (() => {
+  const out = [];
+  for (let i = 0; i < 64; i++) {
+    const t = i / 63;
+    out.push(`hsl(${(200 * t).toFixed(0)} 100% ${(58 + 8 * (1 - t)).toFixed(0)}%)`);
+  }
+  return out;
+})();
+const colorForDist = d => COLORS[Math.min(63, Math.max(0, (d / S.maxRange * 63) | 0))];
+
+/* ============================== 点入库 ============================== */
+function addPoint(angleDeg, distMm, conf) {
+  if (distMm < 20 || distMm > S.maxRange || conf < S.minConf) return;
+  const a = ((angleDeg % 360) + 360) % 360;
+  const bin = Math.min(BINS - 1, (a / 360 * BINS) | 0);
+  S.dist[bin] = distMm; S.conf[bin] = conf; S.stamp[bin] = performance.now();
+  S.sweepDeg = a; S.lastPointAt = performance.now();
+  S.ptsTotal++;
+  if (S.records.length < S.recLimit) S.records.push({ t: performance.now(), a, d: distMm, c: conf });
+}
+
+/* ============================== 帧解析（Web Serial） ============================== */
+class Parser {
+  constructor() { this.buf = new Uint8Array(16384); this.len = 0; }
+
+  feed(chunk) {
+    S.bytes += chunk.length;
+    if (this.len + chunk.length > this.buf.length) {
+      let cap = this.buf.length;
+      while (cap < this.len + chunk.length) cap *= 2;
+      const nb = new Uint8Array(cap); nb.set(this.buf.subarray(0, this.len)); this.buf = nb;
+    }
+    this.buf.set(chunk, this.len); this.len += chunk.length;
+    const b = this.buf; let i = 0;
+    while (this.len - i >= FRAME_LEN) {
+      if (b[i] !== 0x54 || b[i + 1] !== 0x2C) { i++; continue; }
+      if (crc8(b, i, FRAME_LEN - 1) !== b[i + FRAME_LEN - 1]) { S.crcErr++; i++; continue; }
+      const speed = b[i + 2] | (b[i + 3] << 8);
+      const start = (b[i + 4] | (b[i + 5] << 8)) / 100;
+      const end = (b[i + 42] | (b[i + 43] << 8)) / 100;
+      let span = end - start; if (span < 0) span += 360;
+      const step = span / (N_PTS - 1);
+      for (let k = 0; k < N_PTS; k++) {
+        const o = i + 6 + k * 3;
+        addPoint(start + step * k, b[o] | (b[o + 1] << 8), b[o + 2]);
+      }
+      S.speed = speed; S.frames++;
+      i += FRAME_LEN;
+    }
+    if (i > 0) { this.buf.copyWithin(0, i, this.len); this.len -= i; }
+    if (this.len > FRAME_LEN * 64) this.len = 0;
+  }
+  reset() { this.len = 0; }
+}
+const parser = new Parser();
+
+/* 拖尾时间窗：
+   long = 固定 2.5 s（顺滑，但多圈叠加会把快慢的角密度差异抹平）
+   rev  = 约一圈时长（能看出转速带来的点密度差异，但每秒 7 圈时会闪）
+   off  = 不衰减（点一直留到被新点覆盖） */
+function trailWindow() {
+  if (S.trailMode === 'long') return 2.5;
+  if (S.trailMode === 'off') return Infinity;
+  const rpm = S.speed ? S.speed / 6 : 0;
+  return rpm > 20 ? Math.max(0.12, Math.min(2.5, 1.05 * 60 / rpm)) : 2.5;
+}
+
+/* ============================== 渲染 ============================== */
+function render() {
+  const now = performance.now();
+  if (S.view === '3d') render3D(now); else renderPolar(now);
+  requestAnimationFrame(render);
+}
+
+function renderPolar(now) {
+  const { cx, cy, R } = L;
+  const dir = S.cw ? 1 : -1;
+  const ps = S.pointSize;
+  const alive = S.link.ws || S.link.serial || S.link.sim;
+
+  ctxP.clearRect(0, 0, W, H);
+
+  // 扫描光束：单独一层，每帧清空，避免在拖尾画布上留下残影
+  ctxF.clearRect(0, 0, W, H);
+  if (S.beam && alive && now - S.lastPointAt < 1000) {
+    const rad = (S.sweepDeg * dir - 90) * Math.PI / 180;
+    const ex = cx + Math.cos(rad) * R, ey = cy + Math.sin(rad) * R;
+    const g = ctxF.createLinearGradient(cx, cy, ex, ey);
+    g.addColorStop(0, 'rgba(47,208,255,0.02)');
+    g.addColorStop(1, 'rgba(47,208,255,0.35)');
+    ctxF.strokeStyle = g; ctxF.lineWidth = 1.2;
+    ctxF.beginPath(); ctxF.moveTo(cx, cy); ctxF.lineTo(ex, ey); ctxF.stroke();
+  }
+
+  let live = 0, near = Infinity, far = 0;
+  const win = trailWindow();
+  for (let i = 0; i < BINS; i++) {
+    const d = S.dist[i];
+    if (!d) continue;
+    let alpha = 1;
+    if (S.trailMode !== 'off') {
+      const age = (now - S.stamp[i]) / 1000;
+      alpha = 1 - age / win;
+      if (alpha <= 0.02) { S.dist[i] = 0; continue; }
+    }
+    const ang = ((i + 0.5) / BINS * 360) * dir + S.roll;
+    const rad = (ang - 90) * Math.PI / 180;
+    const rr = Math.min(1, d / S.maxRange) * R;
+    const x = cx + Math.cos(rad) * rr, y = cy + Math.sin(rad) * rr;
+
+    ctxP.globalAlpha = alpha;
+    ctxP.fillStyle = colorForDist(d);
+    ctxP.fillRect(x - ps / 2, y - ps / 2, ps, ps);
+
+    if (alpha > 0.02) live++;
+    if (alpha > 0.3) { if (d < near) near = d; if (d > far) far = d; }
+  }
+  ctxP.globalAlpha = 1;
+
+  const hud = [];
+  hud.push(S.link.ws ? '模式：桥接 WebSocket' : S.link.serial ? '模式：Web Serial' : S.link.sim ? '模式：模拟' : '未连接');
+  hud.push(`活跃点 ${live}  ·  量程 ${(S.maxRange / 1000).toFixed(2)} m`);
+  if (live) hud.push(`最近 ${near.toFixed(0)} mm  ·  最远 ${far.toFixed(0)} mm`);
+  if (S.motor === 'stop' && alive) hud.push('⏸ 电机已暂停 —— 点左侧「启动」恢复');
+  else if (alive && now - S.lastPointAt > 1500) hud.push('⚠ 超过 1.5 s 没有收到点');
+  $('hud').textContent = hud.join('\n');
+}
+
+/* ============================== 3D 透视视图 ============================== */
+// 竖直安装：扫描扇面在 XZ 平面（x 水平、z 竖直、y 深度），传感器中心在 (0,0,mountH)
+function sliceWorld(i) {
+  const d = S.dist[i];
+  const dir = S.cw ? 1 : -1;
+  const ang = (((i + 0.5) / BINS * 360) * dir + S.roll) * Math.PI / 180;
+  return [d * Math.cos(ang), S.mountH + d * Math.sin(ang)];
+}
+
+function render3D(now) {
+  const ps = S.pointSize;
+  const alive = S.link.ws || S.link.serial || S.link.sim;
+  const cam = S.cam;
+
+  ctxP.clearRect(0, 0, W, H);
+  ctxF.clearRect(0, 0, W, H);
+  ctxG.clearRect(0, 0, W, H);
+
+  /* ---- 相机 ---- */
+  const tz = S.mountH + 350;
+  const eyeX = cam.dist * Math.cos(cam.pitch) * Math.sin(cam.yaw);
+  const eyeY = -cam.dist * Math.cos(cam.pitch) * Math.cos(cam.yaw);
+  const eyeZ = tz + cam.dist * Math.sin(cam.pitch);
+  let fx = -eyeX, fy = -eyeY, fz = tz - eyeZ;
+  const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  let rx = fy, ry = -fx;                       // cross(f, up=(0,0,1))
+  const rl = Math.hypot(rx, ry) || 1; rx /= rl; ry /= rl;
+  const ux = ry * fz, uy = -rx * fz, uz = rx * fy - ry * fx;   // cross(r, f)
+  const fpx = (H * 0.5) / Math.tan(27 * Math.PI / 180);
+  let PX = 0, PY = 0, PD = 0;
+  function proj(x, y, z) {
+    const dx = x - eyeX, dy = y - eyeY, dz = z - eyeZ;
+    PX = W / 2 + fpx * (dx * rx + dy * ry) / (dx * fx + dy * fy + dz * fz + 1e-6);
+    PY = H / 2 - fpx * (dx * ux + dy * uy + dz * uz) / (dx * fx + dy * fy + dz * fz + 1e-6);
+    PD = dx * fx + dy * fy + dz * fz;
+    return PD > 60 && PX > -50 && PX < W + 50 && PY > -50 && PY < H + 50;
+  }
+
+  /* ---- 地面网格（z = 0 桌面） ---- */
+  ctxG.lineWidth = 1;
+  for (const r of [500, 1000, 2000]) {
+    ctxG.beginPath();
+    let pen = false;
+    for (let a = 0; a <= 360; a += 4) {
+      const rad = a * Math.PI / 180;
+      if (proj(r * Math.cos(rad), r * Math.sin(rad), 0)) {
+        if (pen) ctxG.lineTo(PX, PY); else { ctxG.moveTo(PX, PY); pen = true; }
+      } else pen = false;
+    }
+    ctxG.strokeStyle = r === 2000 ? 'rgba(110,152,214,.26)' : 'rgba(110,152,214,.13)';
+    ctxG.stroke();
+  }
+  // 辐条
+  for (let a = 0; a < 360; a += 30) {
+    const rad = a * Math.PI / 180;
+    ctxG.beginPath();
+    if (proj(0, 0, 0)) { ctxG.moveTo(PX, PY); if (proj(2500 * Math.cos(rad), 2500 * Math.sin(rad), 0)) ctxG.lineTo(PX, PY); }
+    ctxG.strokeStyle = 'rgba(110,152,214,.09)';
+    ctxG.stroke();
+  }
+  // 竖直标尺（在原点）
+  ctxG.font = '10.5px ui-monospace,Consolas,monospace';
+  ctxG.fillStyle = 'rgba(140,175,220,.55)';
+  for (let z = 0; z <= 2500; z += 500) {
+    if (proj(0, 0, z)) {
+      ctxG.beginPath(); ctxG.moveTo(PX - 4, PY); ctxG.lineTo(PX + 4, PY);
+      ctxG.strokeStyle = 'rgba(110,152,214,.5)'; ctxG.stroke();
+      ctxG.fillText(z === 0 ? '0' : (z / 1000).toFixed(1) + ' m', PX + 7, PY + 3);
+    }
+  }
+
+  /* ---- 累积点云 ---- */
+  const cl = S.cloud, cn = cl.length / 4;
+  if (cn) {
+    const stride = cn > 80000 ? 4 : cn > 30000 ? 2 : 1;
+    ctxP.globalAlpha = 0.92;
+    for (let k = 0; k < cn; k += stride) {
+      const o = k * 4;
+      if (proj(cl[o], cl[o + 1], cl[o + 2])) {
+        ctxP.fillStyle = colorForDist(cl[o + 3]);
+        ctxP.fillRect(PX - ps / 2, PY - ps / 2, ps, ps);
+      }
+    }
+    ctxP.globalAlpha = 1;
+  }
+
+  /* ---- 实时切片（叠在当前云台角上） ---- */
+  const yaw = S.yawDeg * Math.PI / 180, cyw = Math.cos(yaw), syw = Math.sin(yaw);
+  let live = 0, near = Infinity, far = 0;
+  const win = trailWindow();
+  for (let i = 0; i < BINS; i++) {
+    if (!S.dist[i]) continue;
+    let alpha = 1;
+    if (S.trailMode !== 'off') {
+      alpha = 1 - (now - S.stamp[i]) / 1000 / win;
+      if (alpha <= 0.02) { S.dist[i] = 0; continue; }
+    }
+    const [x0, z0] = sliceWorld(i);
+    if (proj(x0 * cyw, x0 * syw, z0)) {
+      ctxP.globalAlpha = alpha;
+      ctxP.fillStyle = colorForDist(S.dist[i]);
+      ctxP.fillRect(PX - ps / 2, PY - ps / 2, ps, ps);
+    }
+    if (alpha > 0.02) live++;
+    if (alpha > 0.3) { if (S.dist[i] < near) near = S.dist[i]; if (S.dist[i] > far) far = S.dist[i]; }
+  }
+  ctxP.globalAlpha = 1;
+
+  /* ---- 传感器位置标记 ---- */
+  if (proj(0, 0, S.mountH)) {
+    ctxF.beginPath(); ctxF.arc(PX, PY, 4, 0, Math.PI * 2);
+    ctxF.fillStyle = 'rgba(47,208,255,.85)'; ctxF.fill();
+    ctxF.strokeStyle = 'rgba(47,208,255,.35)'; ctxF.lineWidth = 1;
+    ctxF.beginPath(); ctxF.arc(PX, PY, 9, 0, Math.PI * 2); ctxF.stroke();
+  }
+  /* ---- HUD ---- */
+  const hud = [];
+  hud.push(S.link.ws ? '模式：桥接 WebSocket' : S.link.serial ? '模式：Web Serial' : S.link.sim ? '模式：模拟' : '未连接');
+  hud.push('3D 视角 · 拖动旋转 · 滚轮缩放 · 双击复位');
+  hud.push(`活跃点 ${live}  ·  累积 ${cn} 点  ·  云台角 ${S.yawDeg}°`);
+  if (live) hud.push(`最近 ${near.toFixed(0)} mm  ·  最远 ${far.toFixed(0)} mm`);
+  if (S.motor === 'stop' && alive) hud.push('⏸ 电机已暂停 —— 点左侧「启动」恢复');
+  else if (alive && now - S.lastPointAt > 1500) hud.push('⚠ 超过 1.5 s 没有收到点');
+  $('hud').textContent = hud.join('\n');
+}
+
+/* ============================== 3D 交互 / 控件 ============================== */
+let drag3d = false, d3x = 0, d3y = 0;
+$('stage').addEventListener('mousedown', e => {
+  if (S.view !== '3d') return;
+  drag3d = true; d3x = e.clientX; d3y = e.clientY;
+  $('stage').style.cursor = 'grabbing';
+});
+window.addEventListener('mousemove', e => {
+  if (!drag3d) return;
+  const dx = e.clientX - d3x, dy = e.clientY - d3y;
+  d3x = e.clientX; d3y = e.clientY;
+  S.cam.yaw -= dx * 0.008;
+  S.cam.pitch = Math.max(-0.15, Math.min(1.45, S.cam.pitch + dy * 0.006));
+});
+window.addEventListener('mouseup', () => { drag3d = false; $('stage').style.cursor = ''; });
+$('stage').addEventListener('wheel', e => {
+  if (S.view !== '3d') return;
+  e.preventDefault();
+  S.cam.dist = Math.max(700, Math.min(16000, S.cam.dist * Math.exp(e.deltaY * 0.0012)));
+}, { passive: false });
+$('stage').addEventListener('dblclick', () => { S.cam = { yaw: -0.55, pitch: 0.42, dist: 3600 }; });
+
+function setView(v) {
+  S.view = v;
+  $('vPolar').classList.toggle('sel', v === 'polar');
+  $('v3d').classList.toggle('sel', v === '3d');
+  ctxP.clearRect(0, 0, W, H);
+  ctxF.clearRect(0, 0, W, H);
+  if (v === 'polar') { ctxG.clearRect(0, 0, W, H); drawGrid(); }
+  $('stage').style.cursor = v === '3d' ? 'grab' : '';
+}
+$('vPolar').onclick = () => setView('polar');
+$('v3d').onclick = () => setView('3d');
+
+$('mount').oninput = e => { S.mountH = +e.target.value; $('vMount').textContent = S.mountH + ' mm'; };
+$('roll').oninput = e => { S.roll = +e.target.value; $('vRoll').textContent = S.roll + '°'; };
+$('yawW').oninput = e => { S.yawDeg = +e.target.value; $('vYaw').textContent = S.yawDeg + '°'; };
+
+function snapshotSlice() {
+  const now = performance.now();
+  const yaw = S.yawDeg * Math.PI / 180, cyw = Math.cos(yaw), syw = Math.sin(yaw);
+  let added = 0;
+  for (let i = 0; i < BINS; i++) {
+    const d = S.dist[i];
+    if (!d || now - S.stamp[i] > 1500) continue;
+    const [x0, z0] = sliceWorld(i);
+    S.cloud.push(x0 * cyw, x0 * syw, z0, d);
+    added++;
+  }
+  if (S.cloud.length > S.cloudMax) S.cloud.splice(0, S.cloud.length - S.cloudMax);
+  $('cloudInfo').textContent = `累积 ${S.cloud.length / 4} 点 · 本次 +${added} 点（云台角 ${S.yawDeg}°）`;
+  $('msg').textContent = added ? `已累加 ${added} 点（云台角 ${S.yawDeg}°）` : '没有可用点（先让电机转起来）';
+}
+$('btnSnap').onclick = snapshotSlice;
+$('btnCloudClr').onclick = () => {
+  S.cloud.length = 0;
+  $('cloudInfo').textContent = '累积 0 点 · 转动支架后再点「累加切片」';
+  ctxP.clearRect(0, 0, W, H);
+};
+
+/* ============================== 自动扫描 ============================== */
+function appendScanSlice(yawDeg, pts) {
+  const yw = -yawDeg * Math.PI / 180, cyw = Math.cos(yw), syw = Math.sin(yw);   // 注意 −：平台步进正方向与画面左右相反，镜像回来
+  const dir = S.cw ? 1 : -1;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const a = p[0] / 100, d = p[1];
+    if (!(d > 20) || d > S.maxRange) continue;
+    const ang = (a * dir + S.roll) * Math.PI / 180;
+    const x0 = d * Math.cos(ang), z0 = S.mountH + d * Math.sin(ang);
+    S.cloud.push(x0 * cyw, x0 * syw, z0, d);
+  }
+  if (S.cloud.length > S.cloudMax) S.cloud.splice(0, S.cloud.length - S.cloudMax);
+  $('cloudInfo').textContent = `累积 ${S.cloud.length / 4} 点（自动扫描 ${Math.round(yawDeg)}°）`;
+}
+$('btnScan').onclick = () => {
+  if (!(S.mode === 'ws' && S.ws && S.ws.readyState === 1)) { $('msg').textContent = '自动扫描需要桥接 WebSocket 模式'; return; }
+  S.cloud.length = 0;
+  setView('3d');
+  S.ws.send(JSON.stringify({
+    cmd: 'scan_start', start: +$('sStart').value, end: +$('sEnd').value,
+    step: +$('sStep').value, revs: +$('sRevs').value, mode: $('sMode').value,
+    roll: S.roll, mountH: S.mountH, cw: S.cw, settle: 0.3, speed: 600,
+  }));
+  $('scanInfo').textContent = '正在开始…';
+};
+$('btnScanStop').onclick = () => {
+  if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ cmd: 'scan_stop' }));
+};
+
+/* ============================== 统计 ============================== */
+let lastFrames = 0, lastBytes = 0, lastPts = 0, warm = false;
+setInterval(() => {
+  if (!warm) {                 // 首个 tick 只对齐基线，避免把累计值当成 1 秒增量（刷新后显示 18499 fps）
+    lastFrames = S.frames; lastBytes = S.bytes; lastPts = S.ptsTotal; warm = true;
+  }
+  const df = S.frames - lastFrames, db = S.bytes - lastBytes, dp = S.ptsTotal - lastPts;
+  lastFrames = S.frames; lastBytes = S.bytes; lastPts = S.ptsTotal;
+
+  const rpm = S.speed ? S.speed / 6 : 0;
+  $('cFps').textContent = df;
+  $('cRpm').textContent = rpm ? rpm.toFixed(0) : '—';
+  $('cPps').textContent = dp >= 1000 ? (dp / 1000).toFixed(1) + 'k' : dp;
+  $('sFps').textContent = df;
+  $('sRpm').textContent = rpm ? rpm.toFixed(1) : '—';
+  $('sPps').textContent = dp.toLocaleString();
+  $('sFrames').textContent = S.frames.toLocaleString();
+  $('sCrc').textContent = S.crcErr.toLocaleString();
+  $('sRate').textContent = (db / 1024).toFixed(1) + ' kB/s';
+
+  const ds = [];
+  for (let i = 0; i < BINS; i++) if (S.dist[i]) ds.push(S.dist[i]);
+  if (ds.length) {
+    $('sNear').textContent = Math.min(...ds).toFixed(0) + ' mm';
+    $('sFar').textContent = Math.max(...ds).toFixed(0) + ' mm';
+  } else { $('sNear').textContent = '—'; $('sFar').textContent = '—'; }
+  if (df > 0 && rpm > 0) $('sPerRev').textContent = Math.round(dp / (rpm / 60));
+  else $('sPerRev').textContent = '—';
+
+  const dot = $('dot'); dot.className = '';
+  if (df > 5) dot.classList.add('live');
+  else if (S.link.ws || S.link.serial || S.link.sim) dot.classList.add('on');
+  if (S.errFlash) dot.classList.add('err');
+
+  updateMotorUI();
+
+  const st = S.errFlash ? S.errFlash
+    : S.link.ws ? (df > 5 ? `桥接出数中 · ${df} fps` : '桥接已连接 · 无数据')
+    : S.link.serial ? (df > 5 ? `串口出数中 · ${df} fps` : '串口已连接 · 无数据')
+    : S.link.sim ? '模拟模式' : '未连接';
+  $('hdrState').textContent = st;
+}, 1000);
+
+/* ============================== 模式切换 ============================== */
+function setMode(m) {
+  if (m === S.mode) return;
+  closeAll();
+  stopSim();
+  S.mode = m;
+  $('mWs').classList.toggle('sel', m === 'ws');
+  $('mSerial').classList.toggle('sel', m === 'serial');
+  $('mSim').classList.toggle('sel', m === 'sim');
+  $('paneWs').style.display = m === 'ws' ? '' : 'none';
+  $('paneSerial').style.display = m === 'serial' ? '' : 'none';
+  if (m === 'sim') { S.motor = null; startSim(); } else S.motor = null;
+  updateMotorUI();
+  $('msg').textContent = m === 'sim' ? '模拟数据运行中' : '等待连接…';
+}
+$('mWs').onclick = () => setMode('ws');
+$('mSerial').onclick = () => setMode('serial');
+$('mSim').onclick = () => setMode('sim');
+
+/* ============================== 桥接 WebSocket ============================== */
+function wsUrl() {
+  const host = (location.hostname && location.protocol !== 'file:') ? location.hostname : '127.0.0.1';
+  return `ws://${host}:${WS_PORT}`;
+}
+function connectWs() {
+  closeAll();
+  S.wsManual = false;
+  const url = wsUrl();
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) { setErr('WebSocket 创建失败: ' + e.message); return; }
+  S.ws = ws;
+  $('msg').textContent = '正在连接 ' + url + ' …';
+  $('tip').classList.add('hide');
+
+  ws.onopen = () => {
+    S.link.ws = true; S.errFlash = null;
+    $('btnWs').textContent = '断开桥接'; $('btnWs').classList.remove('primary');
+    $('btnWs').classList.add('danger');
+    $('msg').textContent = '桥接已连接，等待串口数据…';
+    updateMotorUI();
+  };
+  ws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+    if (m.type === 'info') {
+      if (m.state === 'error') setErr(m.msg || '桥接串口错误');
+      else if (m.state === 'probe') $('msg').textContent = m.msg || '探测波特率…';
+      else if (m.state === 'run') { $('msg').textContent = m.msg || '串口已就绪'; S.errFlash = null; }
+      else if (m.state === 'waiting') { $('msg').textContent = m.msg || '等待串口…'; S.errFlash = null; }
+      else if (m.state === 'open' || m.state === 'closed') $('msg').textContent = m.msg || '';
+      if (typeof m.frames === 'number') S.frames = m.frames;
+      if (typeof m.crc === 'number') S.crcErr = m.crc;
+      if (typeof m.bytes === 'number') S.bytes = m.bytes;
+      if (typeof m.speed === 'number') S.speed = m.speed;
+      if ('motor' in m && m.motor !== S.motor) { S.motor = m.motor; updateMotorUI(); }
+      if (m.dps_set && +$('speedSel').value !== m.dps_set) {
+        const opt = [...$('speedSel').options].find(o => +o.value === m.dps_set);
+        if (opt) $('speedSel').value = String(m.dps_set);
+      }
+      if (m.state === 'run' && m.dps_set == null && !S.dpsSynced) {
+        S.dpsSynced = true;                 // 桥接刚起来：把页面选的转速推给雷达
+        ws.send(JSON.stringify({ cmd: 'speed', dps: +$('speedSel').value }));
+      }
+    } else if (m.type === 'data' && Array.isArray(m.pts)) {
+      for (let i = 0; i < m.pts.length; i++) {
+        const p = m.pts[i];
+        addPoint(p[0] / 100, p[1], p[2]);
+      }
+    } else if (m.type === 'scan_state') {
+      S.scan = { running: !!m.running, phase: m.phase, idx: m.idx || 0, total: m.total || 0, yaw: m.yaw };
+      const cn = S.cloud.length / 4;
+      const names = { init: '准备', move: '转动中', collect: '采集数据', slice: '已并入切片', return: '回到 0°', done: '完成', stopped: '已停止', error: '出错' };
+      const yw = (m.yaw != null) ? ` · 云台 ${m.yaw}°` : '';
+      if (m.error) $('scanInfo').textContent = '⚠ ' + m.error;
+      else if (m.running) $('scanInfo').textContent = `${names[m.phase] || m.phase} · 第 ${Math.min(m.idx + 1, m.total)}/${m.total} 站${yw} · 累积 ${cn} 点`;
+      else $('scanInfo').textContent = (m.msg || '就绪') + ` · 累积 ${cn} 点`;
+      $('btnScan').disabled = !!m.running;
+      $('btnScanStop').disabled = !m.running;
+    } else if (m.type === 'scan_slice' && Array.isArray(m.pts)) {
+      appendScanSlice(m.yaw, m.pts);
+    } else if (m.type === 'scan_done') {
+      $('scanInfo').textContent = `扫描完成 · ${m.stations} 站 · ${m.points} 点 → ${m.file}`;
+    }
+  };
+  ws.onclose = () => {
+    if (S.ws !== ws) return;
+    S.link.ws = false; S.ws = null;
+    $('btnWs').textContent = '连接桥接服务'; $('btnWs').classList.add('primary'); $('btnWs').classList.remove('danger');
+    $('msg').textContent = '桥接已断开';
+    updateMotorUI();
+    if (S.mode === 'ws' && !S.wsManual) {          // 桥接重启后自动重连
+      setTimeout(() => { if (S.mode === 'ws' && !S.link.ws) connectWs(); }, 1500);
+    }
+  };
+  ws.onerror = () => { $('msg').textContent = `连不上 ${url} —— 桥接服务没启动？`; };
+}
+$('btnWs').onclick = () => {
+  if (S.link.ws) { S.wsManual = true; if (S.ws) S.ws.close(); } else { S.wsManual = false; connectWs(); }
+};
+
+function setErr(t) {
+  S.errFlash = t;
+  $('msg').textContent = t;
+  $('dot').className = 'err';
+}
+
+/* ============================== Web Serial ============================== */
+const CHIPS = {
+  '1a86:7523': 'CH340', '1a86:55d4': 'CH9102', '1a86:5523': 'CH341',
+  '10c4:ea60': 'CP2102', '10c4:ea70': 'CP2105', '0403:6001': 'FT232',
+  '303a:1001': 'ESP32-S2/S3 USB', '0d28:0204': 'DAPLink/CMSIS-DAP',
+};
+let knownPorts = [];
+function portLabel(p, i) {
+  let s = `COM 端口 ${i + 1}`;
+  const info = (p && p.getInfo) ? (p.getInfo() || {}) : {};
+  if (info.usbVendorId != null) {
+    const vid = info.usbVendorId.toString(16).padStart(4, '0').toUpperCase();
+    const pid = (info.usbProductId ?? 0).toString(16).padStart(4, '0').toUpperCase();
+    const chip = CHIPS[vid.toLowerCase() + ':' + pid.toLowerCase()];
+    s += ` · ${vid}:${pid}` + (chip ? ` (${chip})` : '');
+  }
+  return s;
+}
+async function refreshPorts() {
+  if (!('serial' in navigator)) { $('vPort').textContent = '无 Web Serial'; return; }
+  try { knownPorts = await navigator.serial.getPorts(); } catch (_) { knownPorts = []; }
+  const sel = $('portSel'); const prev = sel.value;
+  sel.replaceChildren();
+  if (!knownPorts.length) {
+    const o = document.createElement('option'); o.value = ''; o.textContent = '— 尚未授权端口 —'; sel.appendChild(o);
+    $('vPort').textContent = '未选'; return;
+  }
+  knownPorts.forEach((p, i) => {
+    const o = document.createElement('option'); o.value = String(i); o.textContent = portLabel(p, i); sel.appendChild(o);
+  });
+  if (prev !== '' && +prev < knownPorts.length) sel.value = prev;
+  $('vPort').textContent = knownPorts[+sel.value] ? portLabel(knownPorts[+sel.value], +sel.value) : `${knownPorts.length} 个`;
+}
+async function addPort() {
+  if (!('serial' in navigator)) { setErr('当前浏览器不支持 Web Serial API（用 Chrome/Edge，经 localhost 打开）'); return; }
+  try {
+    const p = await navigator.serial.requestPort();
+    await refreshPorts();
+    const i = knownPorts.indexOf(p);
+    if (i >= 0) { $('portSel').value = String(i); $('vPort').textContent = portLabel(p, i); }
+  } catch (_) { /* 用户取消 */ }
+}
+async function connectSerial() {
+  if (!('serial' in navigator)) { setErr('当前浏览器不支持 Web Serial API'); return; }
+  let port = knownPorts[+$('portSel').value] || null;
+  if (!port) {
+    try { port = await navigator.serial.requestPort(); } catch (_) { return; }
+    await refreshPorts();
+    const i = knownPorts.indexOf(port);
+    if (i >= 0) $('portSel').value = String(i);
+  }
+  try {
+    await port.open({ baudRate: +$('baud').value, bufferSize: 1 << 20, flowControl: 'none' });
+    S.port = port; S.link.serial = true; S.errFlash = null;
+    parser.reset();
+    $('tip').classList.add('hide');
+    $('btnConn').textContent = '断开串口'; $('btnConn').classList.remove('primary'); $('btnConn').classList.add('danger');
+    updateMotorUI();
+    $('portSel').disabled = true; $('btnAddPort').disabled = true; $('btnRefresh').disabled = true; $('baud').disabled = true;
+    $('msg').textContent = `已打开串口 @ ${$('baud').value}，点左侧「电机 ▶ 启动」开始转动`;
+    readLoop(port);
+  } catch (e) {
+    setErr('打开串口失败：' + e.message + '（可能被别的程序占用）');
+  }
+}
+async function readLoop(port) {
+  try {
+    S.reader = port.readable.getReader();
+    while (true) {
+      const { value, done } = await S.reader.read();
+      if (done) break;
+      if (value && value.length) parser.feed(value);
+    }
+  } catch (e) { console.warn(e); }
+  finally { try { S.reader.releaseLock(); } catch (_) {} S.reader = null; }
+}
+async function disconnectSerial() {
+  try { if (S.reader) { try { await S.reader.cancel(); } catch (_) {} } if (S.port) { try { await S.port.close(); } catch (_) {} } }
+  finally {
+    S.port = null; S.link.serial = false;
+    $('btnConn').textContent = '连接串口'; $('btnConn').classList.add('primary'); $('btnConn').classList.remove('danger');
+    S.motor = null;
+    updateMotorUI();
+    $('portSel').disabled = false; $('btnAddPort').disabled = false; $('btnRefresh').disabled = false; $('baud').disabled = false;
+    $('msg').textContent = '串口已断开';
+    updateMotorUI();
+    if (!S.link.ws && !S.link.sim) $('tip').classList.remove('hide');
+  }
+}
+
+/* ============================== 电机控制 ============================== */
+function canSendCmd() {
+  return (S.mode === 'ws' && S.ws && S.ws.readyState === 1) ||
+         (S.link.serial && S.port && S.port.writable);
+}
+async function sendCmd(kind) {         // kind: 'start' | 'stop'
+  const bytes = kind === 'start' ? START_CMD : STOP_CMD;
+  const dps = +$('speedSel').value;
+  if (S.mode === 'ws' && S.ws && S.ws.readyState === 1) {
+    S.ws.send(JSON.stringify(kind === 'start' ? { cmd: 'start', dps } : { cmd: kind }));
+    return;
+  }
+  if (!S.port || !S.port.writable) { $('msg').textContent = '串口未连接，无法发送指令'; return; }
+  try {
+    const w = S.port.writable.getWriter();
+    if (kind === 'start') await w.write(speedCmd(dps));   // 启动前先设转速
+    await w.write(bytes);
+    w.releaseLock();
+    S.motor = kind === 'start' ? 'run' : 'stop';
+    updateMotorUI();
+    $('msg').textContent = (kind === 'start' ? '已启动电机 ' : '已暂停电机 ') +
+      Array.from(bytes, b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+  } catch (e) { setErr('写串口失败：' + e.message); }
+}
+async function setSpeed(dps) {
+  if (S.mode === 'ws' && S.ws && S.ws.readyState === 1) {
+    S.ws.send(JSON.stringify({ cmd: 'speed', dps }));
+    return;
+  }
+  if (!S.port || !S.port.writable) return;
+  try {
+    const w = S.port.writable.getWriter(); await w.write(speedCmd(dps)); w.releaseLock();
+    $('msg').textContent = `转速设为 ${dps} °/s（${(dps / 6).toFixed(0)} rpm）`;
+  } catch (e) { setErr('写串口失败：' + e.message); }
+}
+$('speedSel').onchange = e => setSpeed(+e.target.value);
+function updateMotorUI() {
+  const ok = canSendCmd();
+  $('btnMotorStart').disabled = !ok;
+  $('btnMotorStop').disabled = !ok;
+  $('speedSel').disabled = !ok || S.motor !== 'run';
+  const el = $('motorState');
+  const rpm = S.speed ? (S.speed / 6) : 0;
+  el.className = '';
+  if (S.mode === 'sim') { el.textContent = '电机：模拟中'; el.classList.add('run'); return; }
+  if (!ok) { el.textContent = '电机：未连接'; return; }
+  if (S.motor === 'stop') { el.textContent = '电机：已暂停'; el.classList.add('stop'); }
+  else if (S.motor === 'run') {
+    el.textContent = '电机：运行中' + (rpm ? ` · ${rpm.toFixed(0)} rpm` : '');
+    el.classList.add('run');
+  } else el.textContent = '电机：已连接，状态未知';
+}
+$('btnMotorStart').onclick = () => sendCmd('start');
+$('btnMotorStop').onclick = () => sendCmd('stop');
+
+$('btnAddPort').onclick = addPort;
+$('btnRefresh').onclick = refreshPorts;
+$('btnConn').onclick = () => S.link.serial ? disconnectSerial() : connectSerial();
+$('portSel').onchange = () => {
+  const i = +$('portSel').value;
+  $('vPort').textContent = knownPorts[i] ? portLabel(knownPorts[i], i) : '未选';
+};
+if ('serial' in navigator) {
+  refreshPorts();
+  navigator.serial.addEventListener('connect', refreshPorts);
+  navigator.serial.addEventListener('disconnect', refreshPorts);
+}
+
+/* ============================== 模拟模式 ============================== */
+let simTimer = null, simAngle = 0;
+function startSim() {
+  if (simTimer) return;
+  S.link.sim = true; S.errFlash = null;
+  $('tip').classList.add('hide');
+  const ROOM_W = 4400, ROOM_H = 3200, PILLAR = { x: -1300, y: 800, r: 260 };
+  simTimer = setInterval(() => {
+    for (let n = 0; n < 42; n++) {
+      simAngle = (simAngle + 0.81) % 360;
+      const rad = simAngle * Math.PI / 180;
+      const dx = Math.sin(rad), dy = Math.cos(rad);
+      let tMin = Infinity;
+      if (Math.abs(dx) > 1e-6) for (const tx of [(ROOM_W / 2) / dx, (-ROOM_W / 2) / dx]) {
+        if (tx > 0 && Math.abs(dy * tx) <= ROOM_H / 2) tMin = Math.min(tMin, tx);
+      }
+      if (Math.abs(dy) > 1e-6) for (const ty of [(ROOM_H / 2) / dy, (-ROOM_H / 2) / dy]) {
+        if (ty > 0 && Math.abs(dx * ty) <= ROOM_W / 2) tMin = Math.min(tMin, ty);
+      }
+      let d = tMin === Infinity ? 0 : tMin;
+      const vx = PILLAR.x, vy = PILLAR.y, proj = vx * dx + vy * dy;
+      const perp2 = vx * vx + vy * vy - proj * proj;
+      if (proj > 0 && perp2 < PILLAR.r * PILLAR.r) {
+        const hit = proj - Math.sqrt(PILLAR.r * PILLAR.r - perp2);
+        if (hit > 0) d = Math.min(d, hit);
+      }
+      d += (Math.random() - 0.5) * 14;
+      if (d > 0) addPoint(simAngle, d, 200);
+    }
+    S.frames += 4; S.bytes += 4 * 47; S.speed = 420 * 6;
+  }, 30);
+}
+function stopSim() { clearInterval(simTimer); simTimer = null; S.link.sim = false; }
+
+/* ============================== 导出 ============================== */
+function download(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const stamp = () => {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+};
+$('btnCsv').onclick = () => {
+  if (!S.records.length) { $('msg').textContent = '还没有数据'; return; }
+  const rows = ['t_s,angle_deg,distance_mm,confidence'];
+  const t0 = S.records[0].t;
+  for (const r of S.records) rows.push(`${((r.t - t0) / 1000).toFixed(3)},${r.a.toFixed(2)},${r.d},${r.c}`);
+  download(new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' }), `lidar-${stamp()}.csv`);
+};
+$('btnPng').onclick = () => {
+  const out = document.createElement('canvas'); out.width = cPts.width; out.height = cPts.height;
+  const g = out.getContext('2d');
+  g.fillStyle = '#05090f'; g.fillRect(0, 0, out.width, out.height);
+  g.drawImage(cGrid, 0, 0); g.drawImage(cPts, 0, 0);
+  out.toBlob(b => download(b, `lidar-scan-${stamp()}.png`));
+};
+
+/* ============================== 控件 ============================== */
+$('range').oninput = e => {
+  S.maxRange = +e.target.value;
+  $('vRange').textContent = S.maxRange + ' mm';
+  drawGrid(); ctxP.clearRect(0, 0, W, H);
+  S.dist.fill(0);
+};
+$('conf').oninput = e => { S.minConf = +e.target.value; $('vConf').textContent = S.minConf; };
+$('psize').oninput = e => { S.pointSize = +e.target.value; $('vSize').textContent = S.pointSize + ' px'; };
+$('trailMode').onchange = e => { S.trailMode = e.target.value; if (S.trailMode === 'off') ctxP.clearRect(0, 0, W, H); };
+$('cw').onchange = e => { S.cw = e.target.checked; ctxP.clearRect(0, 0, W, H); };
+$('beam').onchange = e => { S.beam = e.target.checked; };
+$('rings').onchange = e => { S.rings = e.target.checked; drawGrid(); };
+$('btnClear').onclick = () => {
+  S.dist.fill(0); S.records.length = 0; S.frames = 0; S.crcErr = 0; S.bytes = 0; S.ptsTotal = 0;
+  lastFrames = 0; lastBytes = 0; lastPts = 0; warm = false;
+  ctxP.clearRect(0, 0, W, H);
+  $('msg').textContent = '已清空';
+};
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' && (e.target === document.body)) {
+    e.preventDefault();
+    const order = ['long', 'rev', 'off'];
+    S.trailMode = order[(order.indexOf(S.trailMode) + 1) % order.length];
+    $('trailMode').value = S.trailMode;
+    if (S.trailMode === 'off') ctxP.clearRect(0, 0, W, H);
+  }
+});
+
+function closeAll() {
+  stopSim();
+  if (S.ws) { const old = S.ws; S.ws = null; try { old.close(); } catch (_) {} }
+  S.link.ws = false;
+  $('btnWs').textContent = '连接桥接服务'; $('btnWs').classList.add('primary'); $('btnWs').classList.remove('danger');
+  if (S.link.serial) disconnectSerial();
+}
+
+/* ============================== 启动 ============================== */
+resize();
+setView('3d');
+requestAnimationFrame(render);
+if (!('serial' in navigator)) $('vPort').textContent = '不支持';
+connectWs();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+scans/
+shots/
+tmpdl/
+web/cloud_last.json

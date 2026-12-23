@@ -1,0 +1,358 @@
+// ESP32-C3 SuperMini · 雷达 WiFi 桥
+// 连接 WiFi (你的 2.4G SSID)，固定 IP 192.168.1.101，TCP 服务端口 8889：
+//   - 上电自动连接 WiFi，连不上每 5 s 重试
+//   - TCP 客户端连上后：把雷达 47 字节帧流原样推送；客户端发来的字节原样转发给雷达（A0 启动 / A1 暂停 / A2 设转速）
+//   - 雷达上电不自转：1.5 s 没输出且上游没要求暂停时自动补发启动命令
+//   - 调试日志走 USB CDC（115200），不占用雷达 UART
+// 接线：雷达 TX -> GPIO20，雷达 RX -> GPIO21，5V -> 5V 脚，GND 共地
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+
+static const int PIN_RX = 20;      // ESP 收 <- 雷达 TX
+static const int PIN_TX = 21;      // ESP 发 -> 雷达 RX
+static const uint32_t LIDAR_BAUD = 230400;
+static const uint8_t START_CMD[8] = {0x54, 0xA0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x5E};
+
+// ================= 步进电机 (TMC2209)：STEP=GPIO0, DIR=GPIO1, EN=GPIO3（EN 低电平使能） =================
+static const int PIN_STEP = 0;
+static const int PIN_DIR = 1;
+static const int PIN_EN = 3;
+static const int32_t STEPS_PER_REV = 3200;   // TMC2209 MS1/MS2 都接 3V3 = 1/16 细分: 200*16
+static const float ST_ACC = 1500.0f;         // 加速度 步/s²（3500→ 设太大启停会有冲击声，调柔和些）
+
+static int32_t stPos = 0;                    // 当前步数（相对零点）
+static int32_t stTarget = 0;                 // 目标步数
+static float stSpeed = 0;                    // 当前速度 步/s
+static uint32_t stSpeedMax = 800;            // 最大速度 步/s
+static uint32_t stNextUs = 0;                // 下一步的时刻（micros）
+static uint32_t stStartMs = 0;               // 本次移动开始时刻（millis）
+static bool stEnabled = false;
+static bool stMoving = false;
+
+static const char *WIFI_SSID = "YOUR_WIFI_SSID";      // ← 改成你的 2.4G Wi-Fi 名
+static const char *WIFI_PASS = "YOUR_WIFI_PASSWORD"; // ← 改成你的 Wi-Fi 密码
+static const IPAddress STATIC_IP(192, 168, 1, 101);
+static const IPAddress GATEWAY(192, 168, 1, 1);
+static const IPAddress SUBNET(255, 255, 255, 0);
+static const IPAddress DNS1(192, 168, 1, 1);
+static const uint16_t TCP_PORT = 8889;
+
+static WiFiServer server(TCP_PORT);
+static const int MAX_CLIENTS = 4;
+static WiFiClient clients[MAX_CLIENTS];
+
+static uint32_t lastFromLidar = 0;
+static uint32_t lastCmd = 0;
+static uint32_t lastWifiTry = 0;
+static uint32_t lastLog = 0;
+static uint32_t rxTotal = 0, txTotal = 0;
+static bool autoStart = true;
+static bool serverStarted = false;
+static bool wasConnected = false;
+
+static void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+    Serial.println("STA connected (associated)");
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.print("STA disconnected reason="); Serial.println((int)info.wifi_sta_disconnected.reason);
+  } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    Serial.print("GOT_IP "); Serial.println(IPAddress(info.got_ip.ip_info.ip.addr));
+  }
+}
+
+// 连接 WiFi：路由器是 WPA2/WPA3 混合(sae-mixed, sae_pwe=2 仅 H2E)。Arduino 默认把 sae_pwe_h2e 留成
+// UNSPECIFIED，可能按 H&P 试 SAE，被 AP 忽略 → AUTH_EXPIRE(2)。这里显式设成 BOTH，两种派生都支持。
+static void startConnect() {
+  static const uint8_t BSSID[6] = {0, 0, 0, 0, 0, 0};   // 可选：路由器 2.4G BSSID（填了可加速/稳定连接，全 0 则不用）
+  bool haveBssid = BSSID[0] | BSSID[1] | BSSID[2] | BSSID[3] | BSSID[4] | BSSID[5];
+  if (haveBssid) WiFi.begin(WIFI_SSID, WIFI_PASS, 9, BSSID, false);   // 钉死信道 9 + BSSID，跳过扫描选择
+  else WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifi_config_t wc;
+  if (esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK) {
+    wc.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    wc.sta.pmf_cfg.capable = true;
+    wc.sta.pmf_cfg.required = false;
+    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    Serial.printf("cfg err=%d sae_pwe=%d authmode=%d pmf=%d/%d\n", (int)e, (int)wc.sta.sae_pwe_h2e,
+                  (int)wc.sta.threshold.authmode, (int)wc.sta.pmf_cfg.capable, (int)wc.sta.pmf_cfg.required);
+  }
+  esp_err_t e2 = esp_wifi_connect();
+  Serial.printf("connect err=%d\n", (int)e2);
+}
+
+// 与雷达同款 CRC8（多项式 0x4D，初值 0）
+static uint8_t crc8b(const uint8_t *d, size_t n) {
+  uint8_t c = 0;
+  for (size_t i = 0; i < n; i++) {
+    c ^= d[i];
+    for (int bit = 0; bit < 8; bit++) c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x4D) : (uint8_t)(c << 1);
+  }
+  return c;
+}
+
+// 广播一行文本到所有 TCP 客户端（PC 端解析器只认 0x54 0x2C 的帧，会跳过这些 ASCII）
+static void broadcastText(const char *s) {
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (clients[i] && clients[i].connected()) clients[i].print(s);
+  }
+}
+
+static void stepperEnable(bool on) {
+  stEnabled = on;
+  digitalWrite(PIN_EN, on ? LOW : HIGH);
+}
+
+// 非阻塞版步进：loop() 每次调用到点才发一拍脉冲 —— 转动全程 TCP/串口转发照常进行
+// （旧阻塞版整段移动期间 WiFi 不转发，雷达 UART 溢出丢帧 → 连续扫场采不到数据）
+static void stepperFinish() {
+  stMoving = false;
+  stSpeed = 0;
+  char msg[96];
+  snprintf(msg, sizeof(msg), "#STEP done pos=%ld target=%ld ms=%lu\n",
+           (long)stPos, (long)stTarget, (unsigned long)(millis() - stStartMs));
+  Serial.print(msg);
+  broadcastText(msg);
+}
+
+static void stepperTick() {
+  if (!stMoving || !stEnabled) return;
+  int32_t d = stTarget - stPos;
+  if (d == 0) { stepperFinish(); return; }
+  uint32_t nowUs = micros();
+  if ((int32_t)(nowUs - stNextUs) < 0) return;            // 还没到下一拍
+  int32_t rem = d < 0 ? -d : d;
+  float dt = stSpeed > 0 ? (1.0f / stSpeed) : 0.02f;
+  stSpeed += ST_ACC * dt;
+  float vdec = sqrtf(2.0f * ST_ACC * (float)rem);
+  float v = stSpeed;
+  if (v > (float)stSpeedMax) v = (float)stSpeedMax;
+  if (v > vdec) v = vdec;
+  if (v < 4.0f) v = 4.0f;
+  uint32_t intervalUs = (uint32_t)(1000000.0f / v);
+  digitalWrite(PIN_DIR, d > 0 ? HIGH : LOW);
+  digitalWrite(PIN_STEP, HIGH);
+  delayMicroseconds(3);
+  digitalWrite(PIN_STEP, LOW);
+  stPos += (d > 0) ? 1 : -1;
+  stNextUs += intervalUs;
+  if ((int32_t)(micros() - stNextUs) > 2000) stNextUs = micros();   // 落后 >2 ms 就重新对齐
+  if (stPos == stTarget) stepperFinish();
+}
+
+// 步进控制帧（8 字节，同雷达帧长）：F0 <op> <int32 LE value> <speed/25> <crc8>
+// op: 0x10 相对移动  0x11 绝对移动  0x12 使能(1/0)  0x13 设零点  0x14 查询状态
+static void stepperHandleFrame(const uint8_t *f) {
+  char msg[96];
+  if (crc8b(f, 7) != f[7]) { broadcastText("#STEP err crc\n"); return; }
+  uint8_t op = f[1];
+  int32_t v = (int32_t)((uint32_t)f[2] | ((uint32_t)f[3] << 8) | ((uint32_t)f[4] << 16) | ((uint32_t)f[5] << 24));
+  uint8_t sp = f[6];
+  if (sp >= 1) stSpeedMax = (uint32_t)sp * 5;   // 5..1275 步/s（更细：慢速扫场每 0.25° 能转满 1 圈雷达）
+  switch (op) {
+    case 0x10:
+      if (!stEnabled) stepperEnable(true);
+      stTarget = stPos + v;
+      stMoving = true; stNextUs = micros(); stSpeed = 0; stStartMs = millis();
+      snprintf(msg, sizeof(msg), "#STEP move rel=%ld pos=%ld target=%ld vmax=%lu\n",
+               (long)v, (long)stPos, (long)stTarget, (unsigned long)stSpeedMax);
+      break;
+    case 0x11:
+      if (!stEnabled) stepperEnable(true);
+      stTarget = v;
+      stMoving = true; stNextUs = micros(); stSpeed = 0; stStartMs = millis();
+      snprintf(msg, sizeof(msg), "#STEP move abs=%ld pos=%ld vmax=%lu\n",
+               (long)v, (long)stPos, (unsigned long)stSpeedMax);
+      break;
+    case 0x12:
+      stepperEnable(v != 0);
+      snprintf(msg, sizeof(msg), "#STEP en=%d\n", (int)stEnabled);
+      break;
+    case 0x13:
+      stPos = 0; stTarget = 0; stMoving = false;
+      snprintf(msg, sizeof(msg), "#STEP zero\n");
+      break;
+    case 0x14:
+      snprintf(msg, sizeof(msg), "#STEP status pos=%ld target=%ld moving=%d en=%d sprev=%ld vmax=%lu\n",
+               (long)stPos, (long)stTarget, (int)stMoving, (int)stEnabled, (long)STEPS_PER_REV,
+               (unsigned long)stSpeedMax);
+      break;
+    default:
+      snprintf(msg, sizeof(msg), "#STEP bad-op=%d\n", (int)op);
+  }
+  Serial.print(msg);
+  broadcastText(msg);
+}
+
+// 上游字节流解析：0x54 开头 = 雷达 8 字节命令（转发 UART）；0xF0 开头 = 步进控制帧（本地处理）；其余丢弃
+static uint8_t hostBuf[24];
+static uint8_t hostLen = 0;
+
+static void handleHostByte(uint8_t b, uint32_t now) {
+  if (hostLen >= sizeof(hostBuf)) hostLen = 0;      // 防御：异常堆积
+  hostBuf[hostLen++] = b;
+  while (hostLen > 0) {
+    uint8_t head = hostBuf[0];
+    if (head != 0x54 && head != 0xF0) {              // 不是帧头 → 丢 1 字节
+      memmove(hostBuf, hostBuf + 1, hostLen - 1);
+      hostLen--;
+      continue;
+    }
+    if (hostLen < 8) break;                          // 帧不完整，等下一批
+    if (head == 0x54) {
+      Serial0.write(hostBuf, 8);
+      Serial0.flush();
+      lastCmd = now;
+      for (int i = 0; i < 8; i++) {                  // 54 A0=启动 54 A1=暂停
+        if (hostBuf[i] == 0x54 && i + 1 < 8) {
+          if (hostBuf[i + 1] == 0xA1) autoStart = false;
+          else if (hostBuf[i + 1] == 0xA0) autoStart = true;
+        }
+      }
+    } else {
+      stepperHandleFrame(hostBuf);
+    }
+    memmove(hostBuf, hostBuf + 8, hostLen - 8);
+    hostLen -= 8;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.println("WIFI-BRIDGE boot");
+  pinMode(PIN_STEP, OUTPUT); digitalWrite(PIN_STEP, LOW);
+  pinMode(PIN_DIR, OUTPUT); digitalWrite(PIN_DIR, LOW);
+  pinMode(PIN_EN, OUTPUT); digitalWrite(PIN_EN, HIGH);   // 默认关励磁, 收到移动/使能指令再开
+  esp_log_level_set("wifi", ESP_LOG_DEBUG);
+  esp_log_level_set("wpa", ESP_LOG_DEBUG);
+  esp_log_level_set("wpa_supplicant", ESP_LOG_DEBUG);
+  Serial0.begin(LIDAR_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.onEvent(onWifiEvent);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);                       // 关省电，减小转发延迟
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);         // 这块 SuperMini 在 19.5dBm 档扫不到/连不上，降到 8.5dBm 正常
+  WiFi.setHostname("ld-lidar");
+  WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
+
+  // 开机扫一遍 2.4GHz 网络（ESP32-C3 只支持 2.4G），确认 SSID 可见并打印信号强度
+  int n = WiFi.scanNetworks();
+  Serial.print("scan: found "); Serial.print(n); Serial.println(" networks");
+  for (int i = 0; i < n; i++) {
+    Serial.print("  ["); Serial.print(i); Serial.print("] ");
+    Serial.print(WiFi.SSID(i)); Serial.print(" ch="); Serial.print(WiFi.channel(i));
+    Serial.print(" rssi="); Serial.print(WiFi.RSSI(i));
+    Serial.print(" enc="); Serial.println((int)WiFi.encryptionType(i));
+  }
+  WiFi.scanDelete();
+
+  startConnect();
+  lastWifiTry = millis();
+  Serial.print("WiFi connecting to "); Serial.println(WIFI_SSID);
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  // ---- WiFi 状态机 ----
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasConnected) {
+      wasConnected = true;
+      Serial.print("WiFi connected, IP="); Serial.println(WiFi.localIP());
+      Serial.print("RSSI="); Serial.println(WiFi.RSSI());
+      server.begin();
+      server.setNoDelay(true);
+      serverStarted = true;
+      Serial.print("TCP server on port "); Serial.println(TCP_PORT);
+    }
+  } else {
+    if (wasConnected) {
+      wasConnected = false;
+      serverStarted = false;
+      Serial.println("WiFi lost, reconnecting...");
+    }
+    if (now - lastWifiTry > 10000) {
+      lastWifiTry = now;
+      Serial.print("WiFi retry, status="); Serial.println((int)WiFi.status());
+      WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
+      startConnect();
+    }
+  }
+
+  // ---- 接受新 TCP 客户端 ----
+  if (serverStarted) {
+    WiFiClient nc = server.accept();
+    if (nc) {
+      bool placed = false;
+      for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (!clients[i] || !clients[i].connected()) {
+          clients[i] = nc;
+          clients[i].setNoDelay(true);
+          placed = true;
+          Serial.print("client connected #"); Serial.println(i);
+          break;
+        }
+      }
+      if (!placed) { nc.println("busy"); nc.stop(); }
+    }
+  }
+
+  // ---- 雷达 -> TCP 客户端 ----
+  static uint8_t buf[1024];
+  int n = 0;
+  while (Serial0.available() && n < (int)sizeof(buf)) {
+    buf[n++] = (uint8_t)Serial0.read();
+  }
+  if (n > 0) {
+    lastFromLidar = now;
+    rxTotal += n;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      if (!clients[i]) continue;
+      if (!clients[i].connected()) { clients[i].stop(); continue; }
+      int w = clients[i].write(buf, n);
+      if (w != n) { clients[i].stop(); Serial.print("client dropped #"); Serial.println(i); }
+      else txTotal += n;
+    }
+  }
+
+  // ---- TCP 客户端 -> 雷达指令 / 步进控制帧 ----
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (!clients[i] || !clients[i].connected()) continue;
+    int avail = clients[i].available();
+    while (avail-- > 0) {
+      int c = clients[i].read();
+      if (c < 0) break;
+      handleHostByte((uint8_t)c, now);
+    }
+  }
+
+  // ---- 步进电机 ----
+  stepperTick();
+
+  // ---- 上电不自转：长时间没数据就补发启动命令 ----
+  if (autoStart && now - lastFromLidar > 1500 && now - lastCmd > 1000) {
+    Serial0.write(START_CMD, sizeof(START_CMD));
+    lastCmd = now;
+  }
+
+  // ---- 调试日志 ----
+  if (now - lastLog > 2000) {
+    int conn = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) if (clients[i] && clients[i].connected()) conn++;
+    Serial.print("wifi="); Serial.print(WiFi.status() == WL_CONNECTED ? "up" : "down");
+    Serial.print(" ip="); Serial.print(WiFi.localIP());
+    Serial.print(" clients="); Serial.print(conn);
+    Serial.print(" rx="); Serial.print(rxTotal);
+    Serial.print(" tx="); Serial.println(txTotal);
+    lastLog = now;
+  }
+
+  delayMicroseconds(150);
+  static uint8_t ycount = 0;
+  if (++ycount >= 300) { ycount = 0; delay(1); }   // 周期性让出 CPU（WDT/系统任务）
+}

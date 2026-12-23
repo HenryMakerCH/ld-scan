@@ -1,0 +1,9 @@
+numpy
+matplotlib
+scipy
+scikit-image
+trimesh
+open3d
+fast-simplification
+pyserial
+websockets
