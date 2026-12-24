@@ -9,6 +9,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <Wire.h>
 
 static const int PIN_RX = 20;      // ESP 收 <- 雷达 TX
 static const int PIN_TX = 21;      // ESP 发 -> 雷达 RX
@@ -21,6 +22,34 @@ static const int PIN_DIR = 1;
 static const int PIN_EN = 3;
 static const int32_t STEPS_PER_REV = 3200;   // TMC2209 MS1/MS2 都接 3V3 = 1/16 细分: 200*16
 static const float ST_ACC = 1500.0f;         // 加速度 步/s²（3500→ 设太大启停会有冲击声，调柔和些）
+
+// ================= 磁编码器 AS5600（I2C：SDA=GPIO4, SCL=GPIO5；DIR 接地） =================
+static const int PIN_ENC_SDA = 4;
+static const int PIN_ENC_SCL = 5;
+static const uint8_t ENC_ADDR = 0x36;
+static bool encOk = false;
+static uint16_t encRaw = 0;        // 12 位原始角 0..4095 → 0..360°
+static uint8_t encSt = 0;          // STATUS: bit5 MD(有磁铁) bit4 ML(太弱) bit3 MH(太强)
+static uint32_t lastEncMs = 0, lastEncTxMs = 0;
+
+static bool encRead() {
+  Wire.beginTransmission(ENC_ADDR);
+  Wire.write(0x0C);                                   // RAW_ANGLE 高/低字节
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)ENC_ADDR, 2) != 2) return false;
+  uint8_t hi = (uint8_t)Wire.read(), lo = (uint8_t)Wire.read();
+  encRaw = (uint16_t)(((hi & 0x0F) << 8) | lo);
+  static uint32_t lastSt = 0;                         // 顺带每 100 ms 读 STATUS
+  if (millis() - lastSt > 100) {
+    lastSt = millis();
+    Wire.beginTransmission(ENC_ADDR); Wire.write(0x0B); Wire.endTransmission(false);
+    if (Wire.requestFrom((int)ENC_ADDR, 1) == 1) encSt = (uint8_t)Wire.read();
+  }
+  return true;
+}
+
+// 帧边界跟踪：#ENC 文本行只插在完整帧之后（插在帧中间会害 PC 丢一整帧）
+static int encFpos = 0;
 
 static int32_t stPos = 0;                    // 当前步数（相对零点）
 static int32_t stTarget = 0;                 // 目标步数
@@ -48,6 +77,17 @@ static uint32_t lastCmd = 0;
 static uint32_t lastWifiTry = 0;
 static uint32_t lastLog = 0;
 static uint32_t rxTotal = 0, txTotal = 0;
+
+static void forwardToClients(const uint8_t *b, int n) {
+  if (n <= 0) return;
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (!clients[i]) continue;
+    if (!clients[i].connected()) { clients[i].stop(); continue; }
+    int w = clients[i].write(b, n);
+    if (w != n) { clients[i].stop(); Serial.print("client dropped #"); Serial.println(i); }
+    else txTotal += n;
+  }
+}
 static bool autoStart = false;   // 上电不自动启动雷达（等上位机发 54 A0；收到 0xA0 会置回 true）
 static bool serverStarted = false;
 static bool wasConnected = false;
@@ -230,6 +270,8 @@ void setup() {
   esp_log_level_set("wpa", ESP_LOG_DEBUG);
   esp_log_level_set("wpa_supplicant", ESP_LOG_DEBUG);
   Serial0.begin(LIDAR_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
+  Wire.begin(PIN_ENC_SDA, PIN_ENC_SCL, 100000);        // AS5600 @100 kHz
+  Wire.setTimeOut(20);
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -308,15 +350,30 @@ void loop() {
   while (Serial0.available() && n < (int)sizeof(buf)) {
     buf[n++] = (uint8_t)Serial0.read();
   }
+  // ---- 磁编码器（每 5 ms 读一次） ----
+  if (now - lastEncMs >= 5) { lastEncMs = now; encOk = encRead(); }
+
   if (n > 0) {
     lastFromLidar = now;
     rxTotal += n;
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-      if (!clients[i]) continue;
-      if (!clients[i].connected()) { clients[i].stop(); continue; }
-      int w = clients[i].write(buf, n);
-      if (w != n) { clients[i].stop(); Serial.print("client dropped #"); Serial.println(i); }
-      else txTotal += n;
+    int cut = -1;                                   // 最后一个完整帧的结束位置
+    for (int i = 0; i < n; i++) {
+      uint8_t b = buf[i];
+      if (encFpos == 0) { if (b == 0x54) encFpos = 1; }
+      else if (encFpos == 1) { if (b == 0x2C) encFpos = 2; else encFpos = (b == 0x54) ? 1 : 0; }
+      else if (++encFpos >= 47) { encFpos = 0; cut = i + 1; }
+    }
+    if (cut < 0) {
+      forwardToClients(buf, n);
+    } else {
+      forwardToClients(buf, cut);
+      if (now - lastEncTxMs >= 5) {                 // #ENC <raw12> <status> <ok>
+        lastEncTxMs = now;
+        char em[48];
+        snprintf(em, sizeof(em), "#ENC %u %u %d\n", (unsigned)encRaw, (unsigned)encSt, encOk ? 1 : 0);
+        broadcastText(em);
+      }
+      forwardToClients(buf + cut, n - cut);
     }
   }
 

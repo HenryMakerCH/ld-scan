@@ -86,9 +86,13 @@ class Link(threading.Thread):
         self.ready = threading.Event()
         self._buf = bytearray()
         self._tbuf = bytearray()
+        self.enc = None          # 最新 #ENC raw（None = 还没收到编码器读数）
+        self.enc_st = 0
+        self.enc_ok = 0
+        self.enc_n = 0
 
     # -- 解析 --
-    def _feed(self, data: bytes, t: float):
+    def _feed(self, data: bytes, t: float, enc: float = -1.0):
         self._buf += data
         raw = self._buf
         i, n = 0, len(raw)
@@ -112,7 +116,7 @@ class Link(threading.Thread):
                 d = raw[o] | (raw[o + 1] << 8)
                 c = raw[o + 2]
                 a100 = int(round(((start + step * k) % 360.0) * 100))
-                pts.append((t, a100, d, c))
+                pts.append((t, a100, d, c, enc))
             self.frames += 1
             i += FRAME_LEN
         del raw[:i]
@@ -126,28 +130,47 @@ class Link(threading.Thread):
         t = time.perf_counter()
         buf = self._tbuf
         buf += chunk
-        # 剥出 #STEP 文本行
-        while True:
-            i = buf.find(b"#STEP")
-            if i < 0:
+        # 按流内顺序处理：#STEP / #ENC 文本行与其前后的雷达字节；#ENC 决定其后样本的编码器值
+        while buf:
+            i1, i2 = buf.find(b"#STEP"), buf.find(b"#ENC")
+            cands = [x for x in (i1, i2) if x >= 0]
+            if not cands:
+                # 末尾可能是半个文本行（"#EN" / "#ST" …），留着等下一个 chunk
+                tail = 0
+                for pre in (b"#STEP", b"#ENC"):
+                    for L in range(1, len(pre)):
+                        if buf.endswith(pre[:L]):
+                            tail = max(tail, len(buf) - L)
+                enc_f = -1.0 if self.enc is None else float(self.enc)
+                if tail > 0:
+                    self._feed(bytes(buf[:tail]), t, enc_f)
+                    del buf[:tail]
+                else:
+                    self._feed(bytes(buf), t, enc_f)
+                    buf.clear()
                 break
-            j = buf.find(b"\n", i)
+            i = min(cands)
+            if i > 0:
+                seg = bytes(buf[:i])
+                del buf[:i]
+                self._feed(seg, t, -1.0 if self.enc is None else float(self.enc))
+                continue
+            j = buf.find(b"\n")
             if j < 0:
-                break
-            line = bytes(buf[i:j]).decode("ascii", "replace").strip()
-            del buf[i:j + 1]
-            with self.lock:
-                self.notes.append((t, line))
-        tail = buf.rfind(b"#STEP")
-        if tail >= 0:                       # 半截文本行先留着
-            data = bytes(buf[:tail])
-            buf = bytearray(buf[tail:])
-            self._tbuf = buf
-        else:
-            data = bytes(buf)
-            buf.clear()
-        if data:
-            self._feed(data, t)
+                break                       # 半截文本行，等下一个 chunk
+            line = bytes(buf[:j]).decode("ascii", "replace").strip()
+            del buf[:j + 1]
+            if line.startswith("#ENC"):
+                f = line.split()
+                try:
+                    self.enc = int(f[1]); self.enc_st = int(f[2]); self.enc_ok = int(f[3])
+                    self.enc_n += 1
+                except Exception:
+                    pass
+            else:
+                with self.lock:
+                    self.notes.append((t, line))
+        self._tbuf = buf
 
     def run(self):
         while not self.stop_evt.is_set():
@@ -249,6 +272,9 @@ class Sweeper:
         self.pass_info = []
         self._ni = 0
         self._buf = []           # [(yaw ndarray, a100 ndarray, d ndarray, c ndarray, pass int)]
+        self.enc0 = None         # OP_ZERO 时的编码器 raw（yaw 零点）
+        self.enc_sign = 1.0      # 编码器方向（+1/-1，起始位就位后自检）
+        self._yaw_src = "index"  # 最近一趟的 yaw 来源: "enc" | "index"
         self._lock = threading.Lock()
         self.out_dir = None      # main() 里设为输出目录（进度写 progress.json 用）
         self.cur = None          # 进行中趟：dict(t0, yaw_from, yaw_to, dur) → 进度 yaw 估算
@@ -362,14 +388,20 @@ class Sweeper:
             return z, z.astype(np.int64), z, z.astype(np.int64), 0, ms
         arr = np.asarray(raw, dtype=np.float64)
         n = len(arr)
-        # yaw 按「样本序号」线性映射（不用到达时间戳）：
-        #   Wi-Fi/TCP 卡 0.2–1.5 s 后积压数据会成串到达，时间戳全挤在一起 →
-        #   时间映射会把那一坨样本压到同一个 yaw（缺口+尖峰）。序号线性递增，
-        #   不受到达抖动影响；云台匀速、雷达帧率由内部稳速控制 → 序号≈时间。
-        yaw = yaw_from + (yaw_to - yaw_from) * (np.arange(n, dtype=np.float64) + 0.5) / n
         a100 = arr[:, 1].astype(np.int64)
         d = arr[:, 2].astype(np.int64)
         c = arr[:, 3].astype(np.int64)
+        enc = arr[:, 4] if arr.shape[1] > 4 else np.full(n, -1.0)
+        # yaw 来源优先级：
+        #   1) AS5600 磁编码器绝对角（sample 带 enc；#ENC 每 5 ms 一行，按流内顺序跟随样本）
+        #      → 不再依赖时间，也不依赖云台匀速
+        #   2) 退路：趟内样本序号线性（时间戳会被 TCP 卡顿压扁，见 RESEARCH §20.2）
+        if self.enc0 is not None and n and (enc >= 0).mean() > 0.8:
+            yaw = (((enc - self.enc0 + 2048.0) % 4096.0 - 2048.0) * (360.0 / 4096.0)) * self.enc_sign
+            self._yaw_src = "enc"
+        else:
+            yaw = yaw_from + (yaw_to - yaw_from) * (np.arange(n, dtype=np.float64) + 0.5) / n
+            self._yaw_src = "index"
         return yaw, a100, d, c, len(arr), ms
 
     def run(self, start, end, viz=None):
@@ -398,11 +430,22 @@ class Sweeper:
         link.send(stepper_frame(OP_EN, 1))
         time.sleep(0.15)
         link.send(stepper_frame(OP_ZERO))           # 当前位置 = 0°
-        time.sleep(0.15)
+        time.sleep(0.25)
+        self.enc0 = link.enc                        # 编码器零点（可能为 None = 未接/未通）
+        if self.enc0 is not None:
+            print(f"[scan] 编码器: 零点 raw={self.enc0} status=0x{link.enc_st:02X} ok={link.enc_ok} "
+                  f"({link.enc_n} 行 #ENC)", flush=True)
+        else:
+            print("[scan] ⚠ 没收到 #ENC（编码器未接/固件未更新）→ 退回序号映射", flush=True)
         # 先快速转到起始角（不采数据）
         t0 = time.perf_counter()
         self.move_abs(start, max(self.speed, 1000))
         print(f"[scan] 起始位就位 ({start}°)", flush=True)
+        if self.enc0 is not None and link.enc is not None and abs(start) > 5:
+            a = ((link.enc - self.enc0 + 2048) % 4096 - 2048) * 360.0 / 4096.0
+            self.enc_sign = 1.0 if a * start > 0 else -1.0
+            print(f"[scan] 编码器: 起点 raw={link.enc} → {a:+.2f}°（期望 {start:+.0f}°）方向 {self.enc_sign:+.0f}",
+                  flush=True)
         cur = start
         for k in range(self.passes):
             tgt = end if (k % 2 == 0) else start
@@ -418,7 +461,7 @@ class Sweeper:
             self.passes_done = k + 1
             rate = n / max(1e-6, ms / 1000.0)
             self.pass_info.append(dict(pass_=k + 1, yaw_from=cur, yaw_to=tgt, rpm=rpm, speed=spd, n=n, ms=ms,
-                                       yaw_map="index"))
+                                       yaw_map=self._yaw_src, enc0=self.enc0, enc_sign=self.enc_sign))
             role = "粗扫" if eff_speed(spd) >= 30 else "精扫"
             print(f"[scan] pass {k+1}/{self.passes} [{role}]: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
             cur = tgt
