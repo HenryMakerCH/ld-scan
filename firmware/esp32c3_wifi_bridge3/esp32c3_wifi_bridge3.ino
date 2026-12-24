@@ -10,6 +10,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <Wire.h>
+#include <lwip/sockets.h>
 
 static const int PIN_RX = 20;      // ESP 收 <- 雷达 TX
 static const int PIN_TX = 21;      // ESP 发 -> 雷达 RX
@@ -87,6 +88,60 @@ static void forwardToClients(const uint8_t *b, int n) {
     if (w != n) { clients[i].stop(); Serial.print("client dropped #"); Serial.println(i); }
     else txTotal += n;
   }
+}
+
+// ================= 雷达字节环形缓冲 =================
+// 以前：loop 里直接 clients[i].write() → Wi-Fi 一堵就卡 0.3-0.4 s，单线程读不到 UART → 缓冲溢出丢帧
+// 现在：UART 始终读进 ring（16 KB ≈ 0.7 s 数据），再用非阻塞 lwip_send 往 socket 推（发不动就先留着）
+static const int RING_SZ = 32768;   // 32 KB ≈ 1.6 s 数据（实测遇到 ~1.2 s 的 Wi-Fi 停顿，16 KB 不够）
+static uint8_t ringBuf[RING_SZ];
+static int ringHead = 0, ringTail = 0;
+static uint32_t ringLost = 0;
+
+static inline int ringAvail() { int a = ringHead - ringTail; if (a < 0) a += RING_SZ; return a; }
+static inline int ringFree() { return RING_SZ - 1 - ringAvail(); }
+static inline void ringPush(uint8_t b) { ringBuf[ringHead] = b; if (++ringHead >= RING_SZ) ringHead = 0; }
+static inline void ringDrop(int n) { ringTail += n; if (ringTail >= RING_SZ) ringTail -= RING_SZ; }
+
+static uint8_t pendBuf[1024];            // 已插好 #ENC 的待发字节
+static int pendLen = 0, pendPos = 0;
+
+static int pickClient() {
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (!clients[i]) continue;
+    if (!clients[i].connected()) { clients[i].stop(); continue; }
+    return i;
+  }
+  return -1;
+}
+
+static void flushPend(int fd) {
+  while (pendPos < pendLen) {
+    int w = (int)lwip_send(fd, pendBuf + pendPos, pendLen - pendPos, MSG_DONTWAIT);
+    if (w <= 0) break;                   // EAGAIN：发送缓冲满了，下一轮再发
+    pendPos += w;
+    txTotal += w;
+  }
+  if (pendPos >= pendLen) { pendPos = pendLen = 0; }
+}
+
+static void drainRingToClients(uint32_t now) {
+  (void)now;
+  int idx = pickClient();
+  if (idx < 0) { ringTail = ringHead; return; }   // 没有客户端：丢掉旧数据，免得连上时先吐一堆过期帧
+  int fd = clients[idx].fd();
+  if (fd < 0) return;
+  flushPend(fd);
+  if (pendPos < pendLen) return;         // 上一批还没发完 → 先别动 ring
+  int n = ringAvail();
+  if (n <= 0) return;
+  if (n > (int)sizeof(pendBuf)) n = sizeof(pendBuf);
+  int n1 = n < (RING_SZ - ringTail) ? n : (RING_SZ - ringTail);
+  memcpy(pendBuf, ringBuf + ringTail, n1);
+  if (n > n1) memcpy(pendBuf + n1, ringBuf, n - n1);
+  pendPos = 0; pendLen = n;
+  ringDrop(n);
+  flushPend(fd);
 }
 static bool autoStart = false;   // 上电不自动启动雷达（等上位机发 54 A0；收到 0xA0 会置回 true）
 static bool serverStarted = false;
@@ -330,52 +385,40 @@ void loop() {
   if (serverStarted) {
     WiFiClient nc = server.accept();
     if (nc) {
-      bool placed = false;
-      for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (!clients[i] || !clients[i].connected()) {
-          clients[i] = nc;
-          clients[i].setNoDelay(true);
-          placed = true;
-          Serial.print("client connected #"); Serial.println(i);
-          break;
-        }
-      }
-      if (!placed) { nc.println("busy"); nc.stop(); }
+      // 单客户端模式：新连接顶掉旧连接（死连接不会占住发送口）
+      for (int i = 1; i < MAX_CLIENTS; i++) { if (clients[i]) { clients[i].stop(); clients[i] = WiFiClient(); } }
+      if (clients[0] && clients[0].connected()) clients[0].stop();
+      clients[0] = nc;
+      clients[0].setNoDelay(true);
+      pendPos = pendLen = 0;
+      ringTail = ringHead;             // 清掉连接前的旧字节
+      Serial.println("client connected #0");
     }
   }
 
-  // ---- 雷达 -> TCP 客户端 ----
-  static uint8_t buf[1024];
-  int n = 0;
-  while (Serial0.available() && n < (int)sizeof(buf)) {
-    buf[n++] = (uint8_t)Serial0.read();
-  }
   // ---- 磁编码器（每 5 ms 读一次） ----
   if (now - lastEncMs >= 5) { lastEncMs = now; encOk = encRead(); }
 
-  if (n > 0) {
+  // ---- 雷达 UART -> 环形缓冲（始终读；#ENC 在输入侧按帧边界塞进 ring → 编码器值和采样时刻对应）
+  while (Serial0.available()) {
+    uint8_t b = (uint8_t)Serial0.read();
+    if (ringFree() <= 0) { ringLost++; continue; }   // ring 满了才丢
+    ringPush(b);
     lastFromLidar = now;
-    rxTotal += n;
-    int cut = -1;                                   // 最后一个完整帧的结束位置
-    for (int i = 0; i < n; i++) {
-      uint8_t b = buf[i];
-      if (encFpos == 0) { if (b == 0x54) encFpos = 1; }
-      else if (encFpos == 1) { if (b == 0x2C) encFpos = 2; else encFpos = (b == 0x54) ? 1 : 0; }
-      else if (++encFpos >= 47) { encFpos = 0; cut = i + 1; }
-    }
-    if (cut < 0) {
-      forwardToClients(buf, n);
-    } else {
-      forwardToClients(buf, cut);
-      if (now - lastEncTxMs >= 5) {                 // #ENC <raw12> <status> <ok>
+    rxTotal++;
+    if (encFpos == 0) { if (b == 0x54) encFpos = 1; }
+    else if (encFpos == 1) { if (b == 0x2C) encFpos = 2; else encFpos = (b == 0x54) ? 1 : 0; }
+    else if (++encFpos >= 47) {
+      encFpos = 0;
+      if (now - lastEncTxMs >= 5) {                  // #ENC <raw12> <status> <ok>
         lastEncTxMs = now;
-        char em[48];
-        snprintf(em, sizeof(em), "#ENC %u %u %d\n", (unsigned)encRaw, (unsigned)encSt, encOk ? 1 : 0);
-        broadcastText(em);
+        char em[40];
+        int l = snprintf(em, sizeof(em), "#ENC %u %u %d\n", (unsigned)encRaw, (unsigned)encSt, encOk ? 1 : 0);
+        if (l > 0 && ringFree() >= l) for (int k = 0; k < l; k++) ringPush((uint8_t)em[k]);
       }
-      forwardToClients(buf + cut, n - cut);
     }
   }
+  drainRingToClients(now);
 
   // ---- TCP 客户端 -> 雷达指令 / 步进控制帧 ----
   for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -405,7 +448,9 @@ void loop() {
     Serial.print(" ip="); Serial.print(WiFi.localIP());
     Serial.print(" clients="); Serial.print(conn);
     Serial.print(" rx="); Serial.print(rxTotal);
-    Serial.print(" tx="); Serial.println(txTotal);
+    Serial.print(" tx="); Serial.print(txTotal);
+    Serial.print(" lost="); Serial.print(ringLost);
+    Serial.print(" ring="); Serial.println(ringAvail());
     lastLog = now;
   }
 
