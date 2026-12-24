@@ -11,6 +11,7 @@
 #include <esp_wifi.h>
 #include <Wire.h>
 #include <lwip/sockets.h>
+#include <ArduinoOTA.h>
 
 static const int PIN_RX = 20;      // ESP 收 <- 雷达 TX
 static const int PIN_TX = 21;      // ESP 发 -> 雷达 RX
@@ -313,6 +314,31 @@ static void handleHostByte(uint8_t b, uint32_t now) {
   }
 }
 
+// ================= OTA 在线烧录（ArduinoOTA，UDP 3232；分区表已有 otadata + app0/app1） =================
+static const char *OTA_PASS = "ldscan";
+static bool otaStarted = false;
+
+static void otaBegin() {
+  ArduinoOTA.setHostname("ld-lidar");
+  ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.onStart([]() {
+    Serial.println("OTA start");
+    stepperEnable(false);
+    static const uint8_t SCMD[8] = {0x54, 0xA1, 0x04, 0x00, 0x00, 0x00, 0x00, 0x4A};  // 停雷达，腾带宽
+    Serial0.write(SCMD, 8);
+  });
+  ArduinoOTA.onProgress([](unsigned int p, unsigned int t) {
+    static unsigned int lastPct = 0;
+    unsigned int pct = t ? p * 100 / t : 0;
+    if (pct >= lastPct + 10) { lastPct = pct; Serial.printf("OTA %u%%\n", pct); }
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA done"); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA error %u\n", (unsigned)e); });
+  ArduinoOTA.begin();
+  otaStarted = true;
+  Serial.println("OTA ready (udp 3232)");
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -356,6 +382,8 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
+  if (otaStarted) ArduinoOTA.handle();
+
   // ---- WiFi 状态机 ----
   if (WiFi.status() == WL_CONNECTED) {
     if (!wasConnected) {
@@ -366,6 +394,7 @@ void loop() {
       server.setNoDelay(true);
       serverStarted = true;
       Serial.print("TCP server on port "); Serial.println(TCP_PORT);
+      if (!otaStarted) otaBegin();
     }
   } else {
     if (wasConnected) {
@@ -447,6 +476,7 @@ void loop() {
     Serial.print("wifi="); Serial.print(WiFi.status() == WL_CONNECTED ? "up" : "down");
     Serial.print(" ip="); Serial.print(WiFi.localIP());
     Serial.print(" clients="); Serial.print(conn);
+    Serial.print(" rssi="); Serial.print(WiFi.RSSI());
     Serial.print(" rx="); Serial.print(rxTotal);
     Serial.print(" tx="); Serial.print(txTotal);
     Serial.print(" lost="); Serial.print(ringLost);
