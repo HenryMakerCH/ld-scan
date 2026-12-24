@@ -394,3 +394,9 @@
 - 用户要求：后续不要实时预览窗口，只留进度。`scan_low.py` 删掉 `--live/--snap-every` 与 viz 线程启停（`live_view.py` 脚本和数据流类 `viz_new` 留作备用），改为在 `wait_note` 轮询里每 1 s：stdout 打一行 `pass k/n [粗扫/精扫] yaw +xx.x° xx% 样本 n 剩余 s`，并写 `out/progress.json`（pass_, passes, role, yaw, pct, samples, elapsed, eta, finished）。
 - 扫完 `progress.json` 写成 `{finished: true, samples: N}`；随后仍自动跑 post_scan。
 - 自测（`--start -6 --end 6 --passes 1 --speed-list 10`）：进度行 11 条/11 s、yaw 与样本单调、progress.json 正常。
+
+## 21.5 试配准 run_20261224_204827（失败，不可用）
+
+- 该扫场自身有缺陷（精扫 −35…−49° 塌陷，弱列 28 个，合并覆盖 90.8%）且位置与 202452 不同（y/平移差 ~3.1 m，202452 的 T 直接用只有 4–9% <20mm）。
+- 房间坐标系法 `tmp_reg_room.py` 在这片上失效：tol=12 找不到水平面（已加 tol 12→20→30 回退），v2（顶部 8% RANSAC 找天花板）2D 最佳仅 22.1%；v3 暴力 yaw 0..360/4° × 平移 ±3000/300（tol 80）最好 43.8% @ yaw 79.2 (−484,−2701)，ICP 后 **real <20mm 32.6%、<50mm 47.2%**（202452 那次是 63.2%）；与 202452 片仅 15.9% 重叠；叠加图（`tmp/overlay_204827.png`）红云偏出原云 → 解不可信。
+- 结论：204827 这片不要合并；要用这一位置的数据请重扫一版完好的。相关脚本：`tmp_reg_room2.py` / `tmp_reg_room3.py` / `tmp_reg_refine.py` / `tmp_overlay_204827.py`（`scans/merge4_rs_rc1_rc5_20261224_204827/merged.ply` 是这次失败结果的副产品，仅留档不归档）。

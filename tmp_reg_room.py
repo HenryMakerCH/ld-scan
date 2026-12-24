@@ -28,8 +28,15 @@ print("union %d | new %d" % (len(U), len(C)))
 
 
 def level_and_wall(pts, tag):
-    pl = ransac_planes(pts, iters=400, tol=12.0, max_planes=8)
-    horiz = [(float(pts[m][:, 2].mean()), m.sum(), n, m) for n, d, m in pl if abs(n[2]) > 0.9]
+    # 云台扫得不好的片（有洞/表面毛）tol=12 找不到水平面 → 逐步放宽到 20 / 30 mm
+    horiz = []
+    for tol in (12.0, 20.0, 30.0):
+        pl = ransac_planes(pts, iters=400, tol=tol, max_planes=8)
+        horiz = [(float(pts[m][:, 2].mean()), m.sum(), n, m) for n, d, m in pl if abs(n[2]) > 0.9]
+        if horiz:
+            break
+    if not horiz:
+        raise RuntimeError("[%s] 找不到水平面（天花板）" % tag)
     horiz.sort(key=lambda x: -x[0])
     _, cnt, n, mask = horiz[0]
     if n[2] < 0:
@@ -42,8 +49,12 @@ def level_and_wall(pts, tag):
     L = np.eye(4); L[:3, :3] = R; L[:3, 3] = [0, 0, -zc]
     P = apply_T(pts, L)
     # 主墙：竖直面里点数最多
-    walls = [(m_.sum(), nn_, m_) for nn_, d_, m_ in ransac_planes(P, iters=300, tol=12.0, max_planes=8)
-             if abs(nn_[2]) < 0.2]
+    walls = []
+    for wtol in (12.0, 25.0):
+        walls = [(m_.sum(), nn_, m_) for nn_, d_, m_ in ransac_planes(P, iters=300, tol=wtol, max_planes=8)
+                 if abs(nn_[2]) < 0.2]
+        if walls:
+            break
     walls.sort(key=lambda x: -x[0])
     az = []
     for c_, n_, m_ in walls[:3]:
