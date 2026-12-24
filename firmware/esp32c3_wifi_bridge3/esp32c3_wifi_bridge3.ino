@@ -12,6 +12,7 @@
 #include <Wire.h>
 #include <lwip/sockets.h>
 #include <ArduinoOTA.h>
+#include <Preferences.h>
 
 static const int PIN_RX = 20;      // ESP 收 <- 雷达 TX
 static const int PIN_TX = 21;      // ESP 发 -> 雷达 RX
@@ -69,6 +70,15 @@ static const IPAddress GATEWAY(192, 168, 1, 1);
 static const IPAddress SUBNET(255, 255, 255, 0);
 static const IPAddress DNS1(192, 168, 1, 1);
 static const uint16_t TCP_PORT = 8889;
+
+// WiFi 发射功率：扫描/连接阶段用低功率（19.5dBm 档扫不到/连不上 AP），连上后切高功率加强上行
+static const wifi_power_t TXP_CONNECT = WIFI_POWER_8_5dBm;
+static const wifi_power_t TXP_RUN = WIFI_POWER_19_5dBm;
+// 安全锁：若切高功率导致 brownout 反复重启，NVS 里的 bootTries 会累加，>3 次就停在低功率不再切
+static Preferences prefs;
+static uint8_t bootTries = 0;
+static uint32_t connSinceMs = 0;
+static bool highPowerOn = false;
 
 static WiFiServer server(TCP_PORT);
 static const int MAX_CLIENTS = 4;
@@ -344,6 +354,10 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.println("WIFI-BRIDGE boot");
+  prefs.begin("ldscan", false);
+  bootTries = prefs.getUChar("bt", 0) + 1;
+  prefs.putUChar("bt", bootTries);
+  Serial.print("bootTries="); Serial.println(bootTries);
   pinMode(PIN_STEP, OUTPUT); digitalWrite(PIN_STEP, LOW);
   pinMode(PIN_DIR, OUTPUT); digitalWrite(PIN_DIR, LOW);
   pinMode(PIN_EN, OUTPUT); digitalWrite(PIN_EN, HIGH);   // 默认关励磁, 收到移动/使能指令再开
@@ -359,7 +373,7 @@ void setup() {
   WiFi.onEvent(onWifiEvent);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);                       // 关省电，减小转发延迟
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);         // 这块 SuperMini 在 19.5dBm 档扫不到/连不上，降到 8.5dBm 正常
+  WiFi.setTxPower(TXP_CONNECT);               // 连接期低功率；连上后在 loop 里切 TXP_RUN
   WiFi.setHostname("ld-lidar");
   WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
 
@@ -394,6 +408,14 @@ void loop() {
       server.setNoDelay(true);
       serverStarted = true;
       Serial.print("TCP server on port "); Serial.println(TCP_PORT);
+      connSinceMs = now;
+      if (bootTries <= 3) {
+        WiFi.setTxPower(TXP_RUN);                // 连上了 → 切高功率（连接期一直用 8.5dBm）
+        highPowerOn = true;
+        Serial.print("txpower -> "); Serial.print(WiFi.getTxPower() * 0.25, 1); Serial.println(" dBm");
+      } else {
+        Serial.println("safe mode: stay 8.5dBm (too many reboots)");
+      }
       if (!otaStarted) otaBegin();
     }
   } else {
@@ -401,6 +423,7 @@ void loop() {
       wasConnected = false;
       serverStarted = false;
       Serial.println("WiFi lost, reconnecting...");
+      WiFi.setTxPower(TXP_CONNECT);              // 掉线 → 回到低功率再连
     }
     if (now - lastWifiTry > 10000) {
       lastWifiTry = now;
@@ -469,6 +492,13 @@ void loop() {
     lastCmd = now;
   }
 
+  // ---- 稳定连接 60 s → 清 NVS 重启计数 ----
+  if (wasConnected && bootTries > 0 && now - connSinceMs > 60000) {
+    bootTries = 0;
+    prefs.putUChar("bt", 0);
+    Serial.println("bootTries reset (60s stable)");
+  }
+
   // ---- 调试日志 ----
   if (now - lastLog > 2000) {
     int conn = 0;
@@ -477,6 +507,7 @@ void loop() {
     Serial.print(" ip="); Serial.print(WiFi.localIP());
     Serial.print(" clients="); Serial.print(conn);
     Serial.print(" rssi="); Serial.print(WiFi.RSSI());
+    Serial.print(" txp="); Serial.print(WiFi.getTxPower() * 0.25, 1);
     Serial.print(" rx="); Serial.print(rxTotal);
     Serial.print(" tx="); Serial.print(txTotal);
     Serial.print(" lost="); Serial.print(ringLost);
