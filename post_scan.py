@@ -34,8 +34,12 @@ def col_diffs(y, a, d, pp, ylim, ystep=0.25):
         for i in np.where(cnt > 0)[0]:
             g[i] = np.median(ds[st[i]:st[i + 1]])
         g = g.reshape(ny, 720)
-        dd = np.array([np.median(np.abs(g[i] - g[i + 1])[np.isfinite(g[i]) & np.isfinite(g[i + 1])])
-                       for i in range(ny - 1)])
+        dd = []
+        for i in range(ny - 1):
+            both = np.isfinite(g[i]) & np.isfinite(g[i + 1])
+            # 公共格太少（粗扫一趟每列只有 ~240 格/720）时这列差值没意义 → nan
+            dd.append(np.median(np.abs(g[i][both] - g[i + 1][both])) if both.sum() >= 60 else np.nan)
+        dd = np.array(dd)
         out[lab] = dd
     return out
 
