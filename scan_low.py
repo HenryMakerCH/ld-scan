@@ -9,6 +9,8 @@
     所以每个点都有自己的 yaw（等效「无级」站位）。
   * 一次命令转 180°（speed=100 步/s ≈ 11.25°/s → 16 s），往返多趟（--passes）
     累积原始样本，样本按 (yaw, 仰角) 网格取中位数 → 精细点云（refine.py 也可重跑）。
+  * yaw 映射：按「样本序号」线性（不是到达时间戳）—— Wi-Fi 卡顿后的积压数据成串到达，
+    用时间戳会把样本压成一坨（缺口+尖峰）；序号映射对到达抖动免疫（云台匀速、雷达帧率稳）。
   * 进度：每 1 s 在 stdout 打一行（pass / 当前 yaw / 百分比 / 样本数 / 剩余秒），同时写 out/progress.json
     （字段 pass_, passes, role, yaw, pct, samples, elapsed, eta, finished）→ 外部/Agent 读它就知道进度。
 
@@ -351,21 +353,20 @@ class Sweeper:
             pass
         self.cur = None
         dur = max(1e-6, ms / 1000.0)
-        t_start = t_done - dur
+        # TCP 卡顿后的尾包会晚到：等 0.25 s 把这一趟的样本收齐（下一趟还没发指令）
+        time.sleep(0.25)
         with self.link.lock:
             raw = self.link.samples[k0:]
         if not raw:
             z = np.zeros(0, dtype=np.float64)
             return z, z.astype(np.int64), z, z.astype(np.int64), 0, ms
         arr = np.asarray(raw, dtype=np.float64)
-        t = arr[:, 0]
-        sel = (t >= t_start) & (t <= t_done)
-        arr = arr[sel]
-        if len(arr) == 0:
-            z = np.zeros(0, dtype=np.float64)
-            return z, z.astype(np.int64), z, z.astype(np.int64), 0, ms
-        # 线性换算 yaw（t_start 平台在 yaw_from，t_done 在 yaw_to）
-        yaw = yaw_from + (yaw_to - yaw_from) * (arr[:, 0] - t_start) / dur
+        n = len(arr)
+        # yaw 按「样本序号」线性映射（不用到达时间戳）：
+        #   Wi-Fi/TCP 卡 0.2–1.5 s 后积压数据会成串到达，时间戳全挤在一起 →
+        #   时间映射会把那一坨样本压到同一个 yaw（缺口+尖峰）。序号线性递增，
+        #   不受到达抖动影响；云台匀速、雷达帧率由内部稳速控制 → 序号≈时间。
+        yaw = yaw_from + (yaw_to - yaw_from) * (np.arange(n, dtype=np.float64) + 0.5) / n
         a100 = arr[:, 1].astype(np.int64)
         d = arr[:, 2].astype(np.int64)
         c = arr[:, 3].astype(np.int64)
@@ -416,7 +417,8 @@ class Sweeper:
                 self._buf.append((yaw, a100, d, c, np.full(len(yaw), k, dtype=np.int64)))
             self.passes_done = k + 1
             rate = n / max(1e-6, ms / 1000.0)
-            self.pass_info.append(dict(pass_=k + 1, yaw_from=cur, yaw_to=tgt, rpm=rpm, speed=spd, n=n, ms=ms))
+            self.pass_info.append(dict(pass_=k + 1, yaw_from=cur, yaw_to=tgt, rpm=rpm, speed=spd, n=n, ms=ms,
+                                       yaw_map="index"))
             role = "粗扫" if eff_speed(spd) >= 30 else "精扫"
             print(f"[scan] pass {k+1}/{self.passes} [{role}]: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
             cur = tgt

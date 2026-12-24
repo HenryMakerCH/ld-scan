@@ -22,6 +22,7 @@
 - `room_center_5`（更近位置，外扩 −100..+100 两趟，裁 ±90：覆盖 97.5%，两趟差中位 0.0 mm，voxel 348,764；端部 ±90 柱间差 1.0 mm 与内部一致）
 - `scans\run_20261223_221018`（新策略首扫：±91 外扩、粗 40 + 精 10 步/s、208 s；覆盖 93.4%，voxel 375,683；有丢点弱列——见 RESEARCH §20.1）
 - `scans\merge4_rs_rc1_rc5_run221018`（四片合并 merged.ply 1,232,755 点；新片 FPFH 失败→用房间坐标系配准 `tmp_reg_room.py`，§21）
+- `scans\run_20261224_121041`、`scans\run_20261224_121959`（复测两次；弱列原因已查清=TCP 卡顿把到达时间戳压扁，改序号→yaw 后全部消失，§20.2；8 mm 体素 341,010 / 326,228）
 - `scans\merge_rs_rc_rc5`（三片合并：rs+rc1+rc5 → merged.ply 914,450 点；rc5→rs T 在 rc5_to_rs.json）
 
 ## 结论（详见 docs/RESEARCH.md）
