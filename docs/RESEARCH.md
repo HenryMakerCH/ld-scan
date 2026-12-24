@@ -361,10 +361,10 @@
 ## 21.4 用新扫场 `run_20261224_202452` 与三片合并结果再合并（2026-12-24 20:40）
 
 - 注册：`tmp_reg_room.py scans/run_20261224_202452 90 scans/run_20261224_202452/to_rs.json` → 2D best 72.2% @ yaw 77.57°、t (−470,420)；ICP 后 new→union p50 11.6 mm / <20mm 71.8%；T: yaw 77.52 pitch 1.19 roll −2.76 t (−459,431,424)。
-- 合并：`merge_multi.py --base rs --add rc1 --add rc5 --add 202452@90=to_rs.json --out scans/merge4_rs_rc1_rc5_202452 --voxel 8` → 4,945,453 样本 → **merged.ply 1,148,204 点**。
+- 合并：`merge_multi.py --base rs --add rc1 --add rc5 --add 202452@90=to_rs.json --out scans/merge4_rs_rc1_rc5_20261224_202452 --voxel 8` → 4,945,453 样本 → **merged.ply 1,148,204 点**。
 - 交叉校验 p50/<20mm：base↔new 13.5/68.1 | 13.5/62.9；rc1↔new 17.2/55.6 | 14.2/64.4；rc5↔new 20.6/48.8；all-new <20mm 仅 **1.5%** → 新区域为主。
 - voxel 变体：v12 667,328 / v16 462,323（NN p50 6.35 p90 10.14 <8mm 76.2%）。
-- 归档：`deliverables/merge4_rs_rc1_rc5_202452/`（README + merged/v12/v16 + 6 视角 + transforms + 新扫场副本）。
+- 归档：`deliverables/merge4_rs_rc1_rc5_20261224_202452/`（README + merged/v12/v16 + 6 视角 + transforms + 新扫场副本）。
 
 ## 21. 四片合并：rs + rc1 + rc5 + run_221018（并加「房间坐标系配准」）
 
@@ -377,8 +377,8 @@
   2. 最大竖墙给方位角 → 候选旋转 = 方位差 + k×90°（k=0..3），解决矩形房间四重对称；
   3. 每个候选做 2D 平移网格（±1500 mm/150 mm）用「新点 30 mm 内命中率」打分 → 得 yaw 173.4°、(-950, 710) mm（53.7%，k=1 明显胜出：k=0 仅 21%）；
   4. 最后 3D 点对面 ICP(40/20/12/6 mm) 精修 → p50 15.7 mm、<20mm 59.9%。
-- 最终 T（run221018 → rs）：yaw 172.85°、pitch 0.44°、roll 0.78°、平移 (−944, 711, −539) mm（`scans/merge4_rs_rc1_rc5_run221018/run221018_to_rs.json`）。
-- 四片合并 `scans/merge4_rs_rc1_rc5_run221018/merged.ply`：4,937,456 样本 → 8 mm 体素 **1,232,755 点**。
+- 最终 T（run221018 → rs）：yaw 172.85°、pitch 0.44°、roll 0.78°、平移 (−944, 711, −539) mm（`scans/merge4_rs_rc1_rc5_20261223_221018/run221018_to_rs.json`）。
+- 四片合并 `scans/merge4_rs_rc1_rc5_20261223_221018/merged.ply`：4,937,456 样本 → 8 mm 体素 **1,232,755 点**。
 - 校验（20 mm 体素云 NN）：新↔rc1 p50 18.7–22.6 mm/<20mm 45–53%；新↔rs 27–31 mm/36–41%；新↔rc5 28.7–33.1 mm/37–40%（rc5↔rc1 16–19.4/51–59%，作为参照）。
 - 平面一致性：天花板偏距差 +17.6 mm（与 rc5 的 +17.5 相同）、法向夹角 1.03°；地面 rs −781 / rc1 −785 / rc5 −807 / 新 −804 mm；约 970 mm 的桌面 −977/−974/−962。→ 与前三片同一水平（残差 ~10–20 mm，受天花板波纹限制）。
 
