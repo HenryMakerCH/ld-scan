@@ -55,6 +55,20 @@ def load_enc_calib(path=None):
 ENC_CAL = load_enc_calib()
 
 
+def load_enc_zero(path=None):
+    """enc_zero.json：set_zero.py 定义的绝对零度基准（AS5600 raw）"""
+    p = Path(path) if path else Path(__file__).with_name("enc_zero.json")
+    if not p.exists():
+        return None
+    try:
+        return int(json.loads(p.read_text(encoding="utf-8"))["raw_zero"])
+    except Exception:
+        return None
+
+
+ENC_ZERO = load_enc_zero()
+
+
 def enc_correction(yaw_rel, enc0, cal):
     """yaw_rel 是相对 enc0 的编码器角；表里的 x 是相对表零点 raw 的编码器角 → 加回修正量"""
     if cal is None or enc0 is None:
@@ -474,6 +488,16 @@ class Sweeper:
                   f"({link.enc_n} 行 #ENC)", flush=True)
         else:
             print("[scan] ⚠ 没收到 #ENC（编码器未接/固件未更新）→ 退回序号映射", flush=True)
+        # 绝对零度基准（enc_zero.json）：先把云台转到基准位，再把那里定义为 0°
+        if ENC_ZERO is not None and self.enc0 is not None:
+            yaw_now = ((self.enc0 - ENC_ZERO + 2048) % 4096 - 2048) * 360.0 / 4096.0
+            if abs(yaw_now) > 0.15:
+                print(f"[scan] 绝对基准 raw={ENC_ZERO}：当前 {yaw_now:+.2f}° → 先转到基准位", flush=True)
+                self.move_abs(-yaw_now, max(self.speed, 1000))
+                link.send(stepper_frame(OP_ZERO))
+                time.sleep(0.25)
+            self.enc0 = float(ENC_ZERO)
+            print(f"[scan] 使用绝对零度基准 enc_zero.json raw={ENC_ZERO}", flush=True)
         # 先快速转到起始角（不采数据）
         t0 = time.perf_counter()
         self.move_abs(start, max(self.speed, 1000))
