@@ -358,6 +358,14 @@
 - 同批次对比：`run_20261224_201128`（129,805 体素）虽然体素少，但地面 12.43 / 天花板 14.22 mm、接缝 55.1%、两趟仅 87.0% → 那份数据其实更差（体素少≠干净）；以 202452 为当前最佳。
 - 成品归档：`deliverables/scan_20261224_202452/`（README + `fine_voxel.ply` / `fine.ply` / `raw.npz` / `meta.json` / `shots/`，16 MB）。
 
+## 21.4 用新扫场 `run_20261224_202452` 与三片合并结果再合并（2026-12-24 20:40）
+
+- 注册：`tmp_reg_room.py scans/run_20261224_202452 90 scans/run_20261224_202452/to_rs.json` → 2D best 72.2% @ yaw 77.57°、t (−470,420)；ICP 后 new→union p50 11.6 mm / <20mm 71.8%；T: yaw 77.52 pitch 1.19 roll −2.76 t (−459,431,424)。
+- 合并：`merge_multi.py --base rs --add rc1 --add rc5 --add 202452@90=to_rs.json --out scans/merge4_rs_rc1_rc5_202452 --voxel 8` → 4,945,453 样本 → **merged.ply 1,148,204 点**。
+- 交叉校验 p50/<20mm：base↔new 13.5/68.1 | 13.5/62.9；rc1↔new 17.2/55.6 | 14.2/64.4；rc5↔new 20.6/48.8；all-new <20mm 仅 **1.5%** → 新区域为主。
+- voxel 变体：v12 667,328 / v16 462,323（NN p50 6.35 p90 10.14 <8mm 76.2%）。
+- 归档：`deliverables/merge4_rs_rc1_rc5_202452/`（README + merged/v12/v16 + 6 视角 + transforms + 新扫场副本）。
+
 ## 21. 四片合并：rs + rc1 + rc5 + run_221018（并加「房间坐标系配准」）
 
 新扫场 `scans/run_20261223_221018` 是又一个新位置（与 rc1/rc5 的 20 mm 体素交集只有 2%）。
