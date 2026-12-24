@@ -400,3 +400,12 @@
 - 该扫场自身有缺陷（精扫 −35…−49° 塌陷，弱列 28 个，合并覆盖 90.8%）且位置与 202452 不同（y/平移差 ~3.1 m，202452 的 T 直接用只有 4–9% <20mm）。
 - 房间坐标系法 `tmp_reg_room.py` 在这片上失效：tol=12 找不到水平面（已加 tol 12→20→30 回退），v2（顶部 8% RANSAC 找天花板）2D 最佳仅 22.1%；v3 暴力 yaw 0..360/4° × 平移 ±3000/300（tol 80）最好 43.8% @ yaw 79.2 (−484,−2701)，ICP 后 **real <20mm 32.6%、<50mm 47.2%**（202452 那次是 63.2%）；与 202452 片仅 15.9% 重叠；叠加图（`tmp/overlay_204827.png`）红云偏出原云 → 解不可信。
 - 结论：204827 这片不要合并；要用这一位置的数据请重扫一版完好的。相关脚本：`tmp_reg_room2.py` / `tmp_reg_room3.py` / `tmp_reg_refine.py` / `tmp_overlay_204827.py`（`scans/merge4_rs_rc1_rc5_20261224_204827/merged.ply` 是这次失败结果的副产品，仅留档不归档）。
+
+## 20.9 固件在线烧录（ArduinoOTA）
+
+- 分区表本来就带 `otadata` + `app0/app1`（各 1280K）→ 已加 `ArduinoOTA`（UDP 3232，hostname ld-lidar，password `ldscan`）；OTA 开始时自动停雷达+关电机。固件 1,014,314 B = 77%（槽 1280K）。
+- 先用 USB 烧了一次带 OTA 的固件，随后 `espota.py -i 192.168.1.101 -p 3232 -a ldscan -f build/c3wifi/esp32c3_wifi_bridge3.ino.bin` 实测 **100% Done**，设备重启后 `rssi=-37` 正常上线。以后不用拆线（除非变砖）。
+- 命令（下次直接可用）：
+  `D:\hermes\ld-scan\.venv\Scripts\python.exe D:\arduino-cli\data\packages\esp32\hardware\esp32\3.0.7\tools\espota.py -i 192.168.1.101 -p 3232 -a ldscan -f D:\arduino-cli\build\c3wifi\esp32c3_wifi_bridge3.ino.bin`
+  （别加 `-r`，进度条会把输出刷爆。）
+- 串口调试行加了 `rssi=`；现在近场 -37 dBm —— 之前塌陷时到底是多少，明天在远处扫一次看。
