@@ -398,6 +398,16 @@ class Sweeper:
         #   2) 退路：趟内样本序号线性（时间戳会被 TCP 卡顿压扁，见 RESEARCH §20.2）
         if self.enc0 is not None and n and (enc >= 0).mean() > 0.8:
             yaw = (((enc - self.enc0 + 2048.0) % 4096.0 - 2048.0) * (360.0 / 4096.0)) * self.enc_sign
+            # enc 只有 0.0879°/count 的量化台阶（10 步/s 下一档要 78 ms ≈ 75 个样本）→ 去量化：
+            # 每个台阶内按样本序号线性过渡到下一档读数（云台匀速 → 台阶内真实角是线性爬坡）
+            chg = np.flatnonzero(np.diff(yaw) != 0.0) + 1
+            starts = np.r_[0, chg]
+            ends = np.r_[chg, n]
+            for j in range(len(starts) - 1):
+                s0, s1 = int(starts[j]), int(ends[j])
+                v0 = yaw[s0]
+                v1 = yaw[int(starts[j + 1])]
+                yaw[s0:s1] = v0 + (v1 - v0) * (np.arange(s1 - s0) + 0.5) / (s1 - s0)
             self._yaw_src = "enc"
         else:
             yaw = yaw_from + (yaw_to - yaw_from) * (np.arange(n, dtype=np.float64) + 0.5) / n
