@@ -40,6 +40,31 @@ STOP_CMD = bytes([0x54, 0xA1, 0x04, 0x00, 0x00, 0x00, 0x00, 0x4A])
 OP_REL, OP_ABS, OP_EN, OP_ZERO, OP_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14
 
 
+def load_enc_calib(path=None):
+    """读 enc_calib.json（5° 步进测的「指令角 − 编码器角」表）→ (x_enc_deg, corr_deg, 表零点 raw)"""
+    p = Path(path) if path else Path(__file__).with_name("enc_calib.json")
+    if not p.exists():
+        return None
+    j = json.loads(p.read_text(encoding="utf-8"))
+    xs = np.array([r["enc"] for r in j["rows"]], dtype=np.float64)
+    cs = np.array([-r["err"] for r in j["rows"]], dtype=np.float64)
+    o = np.argsort(xs)
+    return xs[o], cs[o], float(j.get("enc0", 0))
+
+
+ENC_CAL = load_enc_calib()
+
+
+def enc_correction(yaw_rel, enc0, cal):
+    """yaw_rel 是相对 enc0 的编码器角；表里的 x 是相对表零点 raw 的编码器角 → 加回修正量"""
+    if cal is None or enc0 is None:
+        return yaw_rel
+    xs, cs, z0 = cal
+    delta = ((enc0 - z0 + 2048.0) % 4096.0 - 2048.0) * (360.0 / 4096.0)
+    x = (yaw_rel + delta + 180.0) % 360.0 - 180.0
+    return yaw_rel + np.interp(x, xs, cs)
+
+
 def make_speed_cmd(dps: int) -> bytes:
     """A2 设雷达转速: 54 A2 04 <deg/s LE 2B> 00 00 <crc8>"""
     dps = max(120, min(4000, int(dps)))
@@ -408,6 +433,8 @@ class Sweeper:
                 v0 = yaw[s0]
                 v1 = yaw[int(starts[j + 1])]
                 yaw[s0:s1] = v0 + (v1 - v0) * (np.arange(s1 - s0) + 0.5) / (s1 - s0)
+            # 磁铁偏心造成的 S 形非线性（±0.76°）→ 用 5° 校准表（enc_calib.json）扣掉
+            yaw = enc_correction(yaw, self.enc0, ENC_CAL)
             self._yaw_src = "enc"
         else:
             yaw = yaw_from + (yaw_to - yaw_from) * (np.arange(n, dtype=np.float64) + 0.5) / n
