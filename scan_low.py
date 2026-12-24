@@ -309,6 +309,8 @@ class Sweeper:
         self.rpm_list = [int(x) for x in args.rpm_list.split(",") if x.strip()] if args.rpm_list else []
         self.speed_list = [int(x) for x in args.speed_list.split(",") if x.strip()] if args.speed_list else []
         self.pass_info = []
+        self.fix_gaps = bool(getattr(args, "fix_gaps", 0))   # 扫完自动补扫弱列区间
+        self.fix_speed = int(getattr(args, "fix_speed", 10)) # 补扫用的平台速度（步/s）
         self._ni = 0
         self._buf = []           # [(yaw ndarray, a100 ndarray, d ndarray, c ndarray, pass int)]
         self.enc0 = None         # OP_ZERO 时的编码器 raw（yaw 零点）
@@ -455,6 +457,52 @@ class Sweeper:
             self._yaw_src = "index"
         return yaw, a100, d, c, len(arr), ms
 
+    def _fix_gaps(self, thresh=0.6):
+        """扫完看 0.25° 列样本数；被 Wi-Fi 塌陷挖掉的弱列区间再慢速补扫（默认 10 步/s）。
+        只补一次（补完不再递归检查）。"""
+        with self._lock:
+            if not self._buf:
+                return
+            yaw_all = np.concatenate([b[0] for b in self._buf])
+        m = np.abs(yaw_all) <= 90.0
+        iy = np.floor((yaw_all[m] + 90.0) / 0.25).astype(int)
+        ok = (iy >= 0) & (iy < 720)
+        cnt = np.bincount(iy[ok], minlength=720)
+        med = float(np.median(cnt)) if cnt.size else 0.0
+        if med <= 0:
+            return
+        weak = np.where(cnt < thresh * med)[0]
+        if weak.size == 0:
+            print("[scan] 补扫检查: 无弱列 ✓", flush=True)
+            return
+        blocks = []
+        s0 = p0 = int(weak[0])
+        for w in weak[1:]:
+            w = int(w)
+            if w <= p0 + 2:
+                p0 = w
+            else:
+                blocks.append((s0, p0))
+                s0 = p0 = w
+        blocks.append((s0, p0))
+        print("[scan] 补扫检查: 弱列 %d 个 → %d 个区间 %s (中位 %.0f)" % (
+            weak.size, len(blocks),
+            [(round(-90 + a * 0.25, 1), round(-90 + b * 0.25, 1)) for a, b in blocks], med), flush=True)
+        for bi, (a, b) in enumerate(blocks):
+            ylo = max(-91.5, -90.0 + a * 0.25 - 0.5)
+            yhi = min(91.5, -90.0 + b * 0.25 + 0.5)
+            self.move_abs(ylo, max(self.speed, 1000))   # 快速转到区间起点（不计入本趟）
+            k = len(self._buf)
+            yaw2, a100, d, c, n, ms = self.sweep(ylo, yhi, self.fix_speed)
+            with self._lock:
+                self._buf.append((yaw2, a100, d, c, np.full(len(yaw2), k, dtype=np.int64)))
+            self.pass_info.append(dict(pass_=k + 1, yaw_from=ylo, yaw_to=yhi, rpm=None,
+                                       speed=self.fix_speed, n=n, ms=ms,
+                                       yaw_map=self._yaw_src, enc0=self.enc0, enc_sign=self.enc_sign,
+                                       fix_gap=True))
+            print("[scan] 补扫 %d/%d: %+.2f° → %+.2f°  %d 样本  %d ms" % (
+                bi + 1, len(blocks), ylo, yhi, n, ms), flush=True)
+
     def run(self, start, end, viz=None):
         link = self.link
         print(f"[scan] 等连接 {link.host}:{link.port} ...", flush=True)
@@ -526,6 +574,12 @@ class Sweeper:
             role = "粗扫" if eff_speed(spd) >= 30 else "精扫"
             print(f"[scan] pass {k+1}/{self.passes} [{role}]: {cur:+.0f}° → {tgt:+.0f}°  {n} 样本  {ms} ms  {rate:.0f} pts/s  rpm={rpm}  plat_speed={eff_speed(spd)}", flush=True)
             cur = tgt
+        # ---- 可选：自动补扫（--fix-gaps 1）----
+        if self.fix_gaps:
+            try:
+                self._fix_gaps()
+            except Exception as e:
+                print(f"[scan] 补扫出错: {e}", flush=True)
         # 回 0，关电机，停雷达
         self.move_abs(0.0, max(self.speed, 1000))
         link.send(stepper_frame(OP_EN, 0))
@@ -574,6 +628,8 @@ def main():
     ap.add_argument("--ybin", type=float, default=0.5, help="方位角分箱(°)")
     ap.add_argument("--ebin", type=float, default=0.5, help="仰角分箱(°)")
     ap.add_argument("--out", default="", help="输出目录（默认 scans/run_时间戳）")
+    ap.add_argument("--fix-gaps", type=int, default=0, help="1 = 扫完自动补扫弱列区间（Wi-Fi 塌陷留下的小洞）")
+    ap.add_argument("--fix-speed", type=int, default=10, help="补扫速度（步/s，默认 10）")
     args = ap.parse_args()
 
     out = Path(args.out) if args.out else HERE / "scans" / time.strftime("run_%Y%m%d_%H%M%S")
