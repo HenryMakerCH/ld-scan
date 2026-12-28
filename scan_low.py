@@ -204,6 +204,8 @@ class Link(threading.Thread):
                 try:
                     self.enc = int(f[1]); self.enc_st = int(f[2]); self.enc_ok = int(f[3])
                     self.enc_n += 1
+                    if self.enc_ok != 1:        # 编码器没通（I2C 无应答）→ 读数不可信，标记无效
+                        self.enc = -1
                 except Exception:
                     pass
             else:
@@ -530,7 +532,7 @@ class Sweeper:
         time.sleep(0.15)
         link.send(stepper_frame(OP_ZERO))           # 当前位置 = 0°
         time.sleep(0.25)
-        self.enc0 = link.enc                        # 编码器零点（可能为 None = 未接/未通）
+        self.enc0 = link.enc if (link.enc is not None and link.enc >= 0) else None   # 编码器零点（None = 未接/未通）
         if self.enc0 is not None:
             print(f"[scan] 编码器: 零点 raw={self.enc0} status=0x{link.enc_st:02X} ok={link.enc_ok} "
                   f"({link.enc_n} 行 #ENC)", flush=True)
