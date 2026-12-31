@@ -1,105 +1,79 @@
-# 给商家：固件烧录步骤
+# ESP32-C3 Wi-Fi 桥固件
 
-本目录有两个固件，都基于 **Arduino IDE**（不需要 PlatformIO）。
+`esp32c3_wifi_bridge3/` 是当前使用的固件，运行在 **ESP32-C3 SuperMini** 上，把 LD19/LD 兼容
+dToF 雷达、TMC2209 步进云台、AS5600 磁编码器桥接成一条 TCP 数据流，供 `scan_low.py` 采集。
+板子本身的 USB 只用来供电和看串口日志，数据全部走 Wi-Fi。
 
-- `lidar_bridge/lidar_bridge.ino` —— **正常使用就烧这个**，雷达数据透传到 USB
-- `lidar_debug/lidar_debug.ino` —— 客户报"收不到数据"时，让客户烧这个定位问题
+## 接线
 
----
-
-## 一、准备环境（一次性）
-
-1. 装 **Arduino IDE 2.x**：<https://www.arduino.cc/en/software>
-2. 打开 IDE → 文件 → 首选项 → 「附加开发板管理器网址」填：
-   ```
-   https://espressif.github.io/arduino-esp32/package_esp32_index.json
-   ```
-3. 工具 → 开发板 → 开发板管理器 → 搜索 `esp32` → 安装 **esp32 by Espressif Systems**（3.x 或 2.x 都行）
-4. 插上板子，设备管理器里会出现一个 COM 口（CH340 或 CP2102 驱动，Win10/11 一般自带；
-   没有就装 `CH341SER.EXE` 或 `CP210x VCP Driver`）
-
----
-
-## 二、烧录 lidar_bridge
-
-1. Arduino IDE → 文件 → 打开 → 选 `lidar_bridge/lidar_bridge.ino`
-2. 工具 → 开发板 → **ESP32 Dev Module**
-3. 工具 → 端口 → 选那块板子的 COM 口
-4. 点「上传」（→ 箭头图标）
-5. 上传完成后，工具 → 串口监视器，波特率设 **921600**
-   应看到：
-   ```
-   #BRIDGE  RX=GPIO21  TX=GPIO23  lidar=230400  usb=921600
-   #START 启动命令已发送 x3，请在电脑端解析
-   ```
-   （之后不会再有输出 —— 这是正常的，数据是二进制，串口监视器显示为乱码）
-
-> **注意**：烧录时如果报 `Failed to connect`，按住板子上的 BOOT 键再点上传，
-> 或者把波特率降到 115200 重试。
-
----
-
-## 三、接线（必须与固件一致）
-
-| 雷达引脚 | 接到 ESP32 | 说明 |
+| 器件 | 引脚 | ESP32-C3 GPIO |
 |---|---|---|
-| 5V / VCC | 5V / VIN | 峰值约 300 mA，不要接 3.3V |
-| GND | GND | **必须共地** |
-| TX | **GPIO21** | 雷达发 → 单片机收 |
-| RX | **GPIO23** | 单片机发 → 雷达收 |
-| PWM / TIME / SYNC | 不接 | 单机使用不需要 |
+| 雷达 LD19 | TX → | GPIO20 (UART RX)，230400 8N1 |
+| 雷达 LD19 | RX ← | GPIO21 (UART TX) |
+| 雷达 LD19 | 5V / GND | 5V（峰值 ~300 mA）/ 共地 |
+| TMC2209 | STEP / DIR / EN | GPIO0 / GPIO1 / GPIO3（EN 低有效） |
+| TMC2209 | MS1 / MS2 | 3V3（1/16 细分 → 3200 步/圈） |
+| TMC2209 | VIO / VM / GND | 3V3 / 12V / 共地 |
+| AS5600 | SDA / SCL / DIR | GPIO4 / GPIO5 / GND（I²C 地址 0x36，VCC=3V3） |
 
-**TX/RX 必须交叉**，这是第一大坑。
+⚠ AS5600 的 3V3 没有防反接，VCC/GND 接反会烧模块；接线前先量 3V3 = 3.3 V。
 
-如果客户的雷达引脚定义不同，改 `lidar_bridge.ino` 顶部这两行即可：
+## 烧录前必改
+
+固件顶部的 Wi-Fi 配置是占位符，必须换成你自己的：
 
 ```cpp
-#define PIN_LIDAR_RX 21         // 单片机接收 ← 雷达 TX
-#define PIN_LIDAR_TX 23         // 单片机发送 → 雷达 RX
+static const char *WIFI_SSID = "YOUR_WIFI_SSID";
+static const char *WIFI_PASS = "YOUR_WIFI_PASSWORD";
+static const uint8_t BSSID[6] = {0, 0, 0, 0, 0, 0};   // 可选：路由器 2.4G MAC，可加快连接
 ```
 
-改完重新上传。
+设备以 STA 模式连 2.4G 路由器，静态 IP（默认 `192.168.1.101`），TCP server 端口 **8889**。
+ArduinoOTA：UDP 3232，hostname `ld-lidar`，password `ldscan`。
 
----
+## 编译 / USB 烧录
 
-## 四、改波特率
+需要 `arduino-cli` 与 `esp32` core 3.0.7：
 
-```cpp
-#define LIDAR_BAUD   230400     // 雷达波特率
-#define USB_BAUD     921600     // 单片机→电脑，不能低于 460800
+```bash
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" \
+  --build-path build/c3wifi firmware/esp32c3_wifi_bridge3
 ```
 
-- 雷达如果是 115200 的型号，改 `LIDAR_BAUD`
-- `USB_BAUD` 不要往下改。雷达满速约 18.8 kB/s，USB 端低于 460800 会丢数据
-- 改了 `USB_BAUD` 的话，上位机里也要选同一个值
+首次烧录（或改过分区表 / 变砖）走 USB，用 `--no-stub`：
 
----
+```bash
+B=build/c3wifi/esp32c3_wifi_bridge3.ino
+esptool.exe --chip esp32c3 --port COMx --no-stub --baud 115200 \
+  --before default_reset --after hard_reset write_flash \
+  0x0 "$B.bootloader.bin" 0x8000 "$B.partitions.bin" 0x10000 "$B.bin"
+```
 
-## 五、诊断固件怎么用
+`flash_c3.sh` 是作者机器上的编译 + 烧录封装脚本，路径和 COM 号自己改。
 
-客户说"连上了但 0 帧"时，让他：
+## OTA（日常更新）
 
-1. 烧 `lidar_debug`
-2. 打开串口监视器 921600
-3. 把输出整段发回来
+```bash
+python espota.py -i 192.168.1.101 -p 3232 -a ldscan -f build/c3wifi/esp32c3_wifi_bridge3.ino.bin
+```
 
-判读对照：
+ArduinoOTA 开始时会自动停雷达 + 关电机；OTA 成功后设备重启。
 
-| 输出 | 含义 | 让客户做什么 |
-|---|---|---|
-| `#PINS GPIO21 up=0 dn=0` | 信号脚被低阻拉死（短路） | 查线束：地线是不是碰到信号线了，接插件有没有错位 |
-| `#SNIFF edges=0` | 线上完全没有电平跳变 | 雷达转不转？5V 到没到雷达？GND 共了没？ |
-| `#SNIFF edges>0` 但 `#UART bytes=0` | 有信号但读不出 | 波特率不对，或 RX/TX 接反 |
-| `#VERDICT 检测到 54 2C 帧头` | 链路正常 | 去用上位机 |
+## 协议要点
 
-**关键判据**：`edges=0` 表示物理层没信号，这时候再怎么换波特率都没用。
-反过来，有字节但没帧头，才是波特率问题。
+- **数据流**是无分隔符的混合流：47 B 雷达帧（`0x54 0x2C …`，12 点/帧）和文本行混在一起，
+  文本行有 `#ENC <raw> <status> <ok>`（每 5 ms，AS5600 绝对角）和 `#STEP …` 回执。
+  解析方要在 bytes 上按帧结构切，**不能按 `\n` 切行**（雷达帧里任意字节都可能是 `0x0A`）。
+- **步进控制帧** 8 字节：`0xF0 <op> <int32 LE value> <speed> <crc8>`，
+  op `0x10` 相对 / `0x11` 绝对 / `0x12` 使能 / `0x13` 设零 / `0x14` 查询；`speed` 字节 = 步/s ÷ 5。
+- 雷达命令：`54 A0 04 00 00 00 00 5E` 启动，`54 A1 …` 停止，`54 A2 04 <dps LE16> 00 00 <crc>` 设转速。
+- 串口日志（115200，每 2 s 一行）：`wifi=up ip=192.168.1.101 clients=1 rssi=-56 txp=19.5 rx=.. tx=.. lost=0 ring=0`。
 
----
+## 坑
 
-## 六、批量生产建议
-
-1. 固件烧好后，先用上位机确认能看到点云再出货
-2. 线材建议 ≤ 20 cm。230400 下一位只有 4.34 µs，线太长会误码
-3. 雷达 TX 如果是开漏输出，需要在 TX 与 3.3V 之间加 4.7 kΩ 上拉
-4. 每台出货前记下 COM 口和测试截图，方便售后对照
+- 该 SuperMini 的 Wi-Fi 发射功率**连接阶段必须 8.5 dBm**（19.5 档扫不到 / 连不上 AP），连上后在主循环里切到
+  19.5 dBm，掉线切回 8.5；NVS `bootTries` 连续重启 > 3 次就停在 8.5（防 brownout 砖）。
+- 雷达发过停止命令或多次复位后会卡在停止态，`54 A0` 唤不醒 → 断电 2 s 重上电。
+- 板子只由 USB 供电，拔掉 USB = 断电；重启后 10–30 s 内 TCP 8889 连不上是正常的，重试即可。
+- `WiFiClient::availableForWrite()` 在 esp32 core 3.0.7 恒返回 0，发数据走 `fd()` + `lwip_send(..., MSG_DONTWAIT)`。
+- 单核 C3 被阻塞一下（如阻塞式步进）就全局停摆，所以步进必须非阻塞；要更稳可以换双核 ESP32 / S3。
